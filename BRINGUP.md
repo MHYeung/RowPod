@@ -79,3 +79,5 @@ Open `http://localhost:8080/lab.html?v=16.9` in Chrome/Edge (not `file://`). Har
 - ESP32-C3 datasheet "Strapping Pins": GPIO2 (battery divider) and GPIO8 (IMU INT1) must still allow GPIO9+RST download mode with a battery fitted
 - Chrome Web Bluetooth secure context (`localhost` or HTTPS)
 - Software sync accuracy is visual/ms-scale only
+- IMU/mag/DRDY sampling: [docs/SENSOR_SAMPLING.md](docs/SENSOR_SAMPLING.md)
+- IMU lab host: [docs/LAB_DASHBOARD.md](docs/LAB_DASHBOARD.md)
