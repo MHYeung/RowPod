@@ -76,10 +76,13 @@ That page is not the towpath UI. Do not fold HYROX or mag-cal into RowPod.
 - Read/Write `…2006`: workout profile (`0` general, `1` HYROX, `2` rowing)
 - Write `…2007`: legacy 8-byte session command
 - Read/Notify `…2008`: legacy 36-byte session status
-- Read `…2009`: capabilities (formats, rates, MTU, queue depth)
+- Read `…2009`: capabilities (formats, rates, MTU, queue depth). Byte map,
+  feature-flag bits, session command/state/error numbers, and CSV v8 columns:
+  [`docs/SESSION_PROTOCOL.md`](../../docs/SESSION_PROTOCOL.md)
 - Write `…200a`: v16 12-byte session command with command id
 - Read/Notify `…200b`: v16 56-byte status with applied rate, drain barrier,
-  32-bit sample boundaries, and queue high-water
+  32-bit sample boundaries, and queue high-water. A rejected command does not
+  notify; read this characteristic for `error_reason`
 - Write `…200c`: speed-coach control. `1` zero, `2` + side byte (`0` stroke, `1` bow), `3` clear the in-progress stroke
 
 ### Rates
