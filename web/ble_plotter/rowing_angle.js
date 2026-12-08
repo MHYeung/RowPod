@@ -18,6 +18,7 @@ const DC_ALPHA = 0.2;
 const DC_TAU_S = 0.45;
 const GRAVITY_TRIM_TAU_S = 2;
 const BIAS_CLAMP_DPS = 40;
+const STILL_GYRO_MAX_DPS = 50;
 const MIN_ARC_DEG = 20;
 const FINISH_TIMEOUT_MS = 2500;
 const FEATHER_ON_DEG = 45;
@@ -69,6 +70,60 @@ export function featherDeg(g, shaftAxis) {
   const j = (shaftAxis + 1) % 3;
   const k = (shaftAxis + 2) % 3;
   return Math.atan2(v[j], v[k]) * (180 / Math.PI);
+}
+
+export function initialShaftVector(g, seedAxis) {
+  const gn = hypot3(g.x, g.y, g.z);
+  const gx = g.x / gn;
+  const gy = g.y / gn;
+  const gz = g.z / gn;
+  const ex = seedAxis === 0 ? 1 : 0;
+  const ey = seedAxis === 1 ? 1 : 0;
+  const ez = seedAxis === 2 ? 1 : 0;
+  const d = ex * gx + ey * gy + ez * gz;
+  const sx = ex - d * gx;
+  const sy = ey - d * gy;
+  const sz = ez - d * gz;
+  const sn = Math.sqrt(sx * sx + sy * sy + sz * sz);
+  if (sn < 1e-6) return { x: ex, y: ey, z: ez };
+  return { x: sx / sn, y: sy / sn, z: sz / sn };
+}
+
+export function featherDegFromShaft(g, shaft, seedAxis) {
+  const sn = hypot3(shaft.x, shaft.y, shaft.z);
+  const sx = shaft.x / sn;
+  const sy = shaft.y / sn;
+  const sz = shaft.z / sn;
+  const k = (seedAxis + 2) % 3;
+  let kx = k === 0 ? 1 : 0;
+  let ky = k === 1 ? 1 : 0;
+  let kz = k === 2 ? 1 : 0;
+  let dk = kx * sx + ky * sy + kz * sz;
+  let ukx = kx - dk * sx;
+  let uky = ky - dk * sy;
+  let ukz = kz - dk * sz;
+  let ukn = Math.sqrt(ukx * ukx + uky * uky + ukz * ukz);
+  if (ukn < 1e-6) {
+    const alt = (seedAxis + 1) % 3;
+    kx = alt === 0 ? 1 : 0;
+    ky = alt === 1 ? 1 : 0;
+    kz = alt === 2 ? 1 : 0;
+    dk = kx * sx + ky * sy + kz * sz;
+    ukx = kx - dk * sx;
+    uky = ky - dk * sy;
+    ukz = kz - dk * sz;
+    ukn = Math.sqrt(ukx * ukx + uky * uky + ukz * ukz);
+    if (ukn < 1e-6) return featherDeg(g, seedAxis);
+  }
+  ukx /= ukn;
+  uky /= ukn;
+  ukz /= ukn;
+  const ujx = uky * sz - ukz * sy;
+  const ujy = ukz * sx - ukx * sz;
+  const ujz = ukx * sy - uky * sx;
+  const gj = g.x * ujx + g.y * ujy + g.z * ujz;
+  const gk = g.x * ukx + g.y * uky + g.z * ukz;
+  return Math.atan2(gj, gk) * (180 / Math.PI);
 }
 
 function hypot3(x, y, z) {
@@ -138,21 +193,41 @@ export class OarAngleTracker {
     this._unwrapped = 0;
     this._yawPrev = null;
     this._g = { x: 0, y: 0, z: 1 };
+    this._gInit = false;
     this._shaftAxis = 2;
+    this._shaftVec = { x: 0, y: 0, z: 1 };
+    this._shaftPos = { x: 0, y: 0, z: 1 };
+    this._shaftNeg = { x: 0, y: 0, z: 1 };
+    this._shaftPosN = 0;
+    this._shaftNegN = 0;
+    this._shaftConfident = false;
     this._featherRef = 0;
     this.feather = 0;
     this._angleRef = "none";
     this._nominalCentre = nominal;
+    this._autoCentredArc = 0;
+    this._autoStrokes = 0;
     this._featherSin = 0;
     this._featherCos = 0;
     this._featherN = 0;
     this._omegaBias = 0;
+    this._gyroBias = { x: 0, y: 0, z: 0 };
     this._stillSec = 0;
-    this._stillSum = 0;
+    this._stillSumX = 0;
+    this._stillSumY = 0;
+    this._stillSumZ = 0;
     this._stillN = 0;
     this._parked = false;
+    this._hasPrevGyro = false;
+    this._prevGx = 0;
+    this._prevGy = 0;
+    this._prevGz = 0;
     this._recentArcs = [];
     this._prevLockedCatchT = null;
+    this._lastCatchRaw = null;
+    this._prevLockedCatchRaw = null;
+    this._prevLockedFinishT = null;
+    this._prevLockedFinishRaw = null;
     this._driveSq = 0;
     this._drivePeak = 0;
     this._thetaAtPeak = 0;
@@ -209,17 +284,29 @@ export class OarAngleTracker {
     this._lastWalk = 0;
     this._dcStrokes = 0;
     this._shaftAxis = pickShaftAxis(this._g);
-    this._featherRef = featherDeg(this._g, this._shaftAxis);
+    this._shaftVec = initialShaftVector(this._g, this._shaftAxis);
+    this._shaftPos = { ...this._shaftVec };
+    this._shaftNeg = { ...this._shaftVec };
+    this._shaftPosN = 0;
+    this._shaftNegN = 0;
+    this._shaftConfident = false;
+    this._featherRef = featherDegFromShaft(this._g, this._shaftVec, this._shaftAxis);
     this.feather = 0;
     this._expect = "catch";
     this.zeroed = true;
     this.theta = 0;
     this._angleRef = "zero";
+    this._autoCentredArc = 0;
+    this._autoStrokes = 0;
     this._featherSin = 0;
     this._featherCos = 0;
     this._featherN = 0;
     this._recentArcs = [];
     this._prevLockedCatchT = null;
+    this._lastCatchRaw = null;
+    this._prevLockedCatchRaw = null;
+    this._prevLockedFinishT = null;
+    this._prevLockedFinishRaw = null;
     this._featherTrusted = true;
     this._driveLeakCount = 0;
     this._driveDone = 0;
@@ -232,13 +319,14 @@ export class OarAngleTracker {
     this._resetFilters();
   }
 
-  /** Hold the previous rate across a dropped burst, then one 56 Hz step. */
+  /** Hold the previous rate across a dropped burst, then trapezoidal step for one 56 Hz step. */
   _shaftStep(dtSec, omega) {
     const nominal = 1 / 56;
     const maxHold = 0.4;
     if (dtSec <= 1e-4 || dtSec >= maxHold) return 0;
-    if (dtSec <= nominal * 1.5) return omega * dtSec;
-    return this.lastOmega * (dtSec - nominal) + omega * nominal;
+    const avgOmega = this.prevT != null ? 0.5 * (this.lastOmega + omega) : omega;
+    if (dtSec <= nominal * 1.5) return avgOmega * dtSec;
+    return this.lastOmega * (dtSec - nominal) + avgOmega * nominal;
   }
 
   /** Drop in-progress catch/finish without touching Zero or the DC lock. */
@@ -271,13 +359,17 @@ export class OarAngleTracker {
     const dtSec = this.prevT != null ? (t - this.prevT) / 1000 : 0;
     const dtOk = dtSec > 1e-4 && dtSec < 0.05;
     const eng = frame.eng || {};
+    const prevRaw = this._raw;
+    const rawGyroPath = hasRawGyro(frame) || !frame.quat;
+    if (rawGyroPath) {
+      this._noteStillBias(eng, dtSec, dtOk);
+    }
     this._updateGravity(eng, dtSec, dtOk);
 
     let omegaVert = 0;
     if (hasRawGyro(frame)) {
       this._source = "gyro";
       const omegaVertRaw = this._verticalRate(eng);
-      this._noteStillBias(eng, dtSec, dtOk, omegaVertRaw);
       omegaVert = omegaVertRaw - this._omegaBias;
       if (!this._parked) this._raw += this._shaftStep(dtSec, omegaVert);
     } else if (frame.quat) {
@@ -296,9 +388,18 @@ export class OarAngleTracker {
     } else {
       this._source = "gyro";
       const omegaVertRaw = this._verticalRate(eng);
-      this._noteStillBias(eng, dtSec, dtOk, omegaVertRaw);
       omegaVert = omegaVertRaw - this._omegaBias;
       if (!this._parked) this._raw += this._shaftStep(dtSec, omegaVert);
+    }
+
+    if (
+      dtOk &&
+      this._angleRef !== "none" &&
+      this.lastFinish != null &&
+      this._expect === "catch" &&
+      hasRawGyro(frame)
+    ) {
+      this._updateShaftFromRecovery(eng, this._rawGravityRate(eng));
     }
 
     if (dtOk && omegaVert > 0) {
@@ -306,18 +407,23 @@ export class OarAngleTracker {
       this._dc += a * (this._dcTarget - this._dc);
     }
     this.theta = this._raw - this._dc;
-    this.feather = wrap180(featherDeg(this._g, this._shaftAxis) - this._featherRef);
+    this.feather = wrap180(
+      featherDegFromShaft(this._g, this._shaftVec, this._shaftAxis) - this._featherRef
+    );
     this.omegaVert = omegaVert;
     if (dtOk && this._expect === "finish") {
       this._accumDrive(this.theta, this.feather);
       this._accumDrivePower(omegaVert, dtSec);
       if (this._angleRef === "none") {
-        this._accumRawFeather(featherDeg(this._g, this._shaftAxis));
+        this._accumRawFeather(
+          featherDegFromShaft(this._g, this._shaftVec, this._shaftAxis)
+        );
       }
     }
-    const tOmega = this.prevT != null ? (this.prevT + t) / 2 : t;
+    const tOmega =
+      this._source === "yaw" && this.prevT != null ? (this.prevT + t) / 2 : t;
     const events = [];
-    const event = this._maybeEvent(t, tOmega, this.theta, omegaVert);
+    const event = this._maybeEvent(t, tOmega, this.theta, omegaVert, prevRaw);
     if (event) events.push(event);
     const featherEv = this._maybeFeatherOn(t, this.feather);
     if (featherEv) events.push(featherEv);
@@ -376,24 +482,55 @@ export class OarAngleTracker {
     return Math.max(-BIAS_CLAMP_DPS, Math.min(BIAS_CLAMP_DPS, v));
   }
 
-  /** ġ = −ω × g, then a slow nudge toward accel when the specific force is 1 g. */
+  /** 2nd-order midpoint gyro rotation + continuous trust-gated accel trim. */
   _updateGravity(eng, dtSec, dtOk) {
-    if (!dtOk) return;
     const ax = Number.isFinite(eng.ax) ? eng.ax : 0;
     const ay = Number.isFinite(eng.ay) ? eng.ay : 0;
     const az = Number.isFinite(eng.az) ? eng.az : 1;
-    const wx = ((Number.isFinite(eng.gx) ? eng.gx : 0) * Math.PI) / 180;
-    const wy = ((Number.isFinite(eng.gy) ? eng.gy : 0) * Math.PI) / 180;
-    const wz = ((Number.isFinite(eng.gz) ? eng.gz : 0) * Math.PI) / 180;
-    const cx = wy * this._g.z - wz * this._g.y;
-    const cy = wz * this._g.x - wx * this._g.z;
-    const cz = wx * this._g.y - wy * this._g.x;
-    this._g.x -= cx * dtSec;
-    this._g.y -= cy * dtSec;
-    this._g.z -= cz * dtSec;
     const an = hypot3(ax, ay, az);
-    if (Math.abs(an - 1) < 0.1) {
-      const k = 1 - Math.exp(-dtSec / GRAVITY_TRIM_TAU_S);
+    if (!this._gInit && an > 0.5 && an < 1.8) {
+      this._g = { x: ax / an, y: ay / an, z: az / an };
+      this._gInit = true;
+    }
+    const rawGx = (Number.isFinite(eng.gx) ? eng.gx : 0) - this._gyroBias.x;
+    const rawGy = (Number.isFinite(eng.gy) ? eng.gy : 0) - this._gyroBias.y;
+    const rawGz = (Number.isFinite(eng.gz) ? eng.gz : 0) - this._gyroBias.z;
+    if (!dtOk) {
+      this._prevGx = rawGx;
+      this._prevGy = rawGy;
+      this._prevGz = rawGz;
+      this._hasPrevGyro = true;
+      return;
+    }
+    const deg2rad = Math.PI / 180;
+    const wx = 0.5 * ((this._hasPrevGyro ? this._prevGx : rawGx) + rawGx) * deg2rad;
+    const wy = 0.5 * ((this._hasPrevGyro ? this._prevGy : rawGy) + rawGy) * deg2rad;
+    const wz = 0.5 * ((this._hasPrevGyro ? this._prevGz : rawGz) + rawGz) * deg2rad;
+    const alphaDps2 = this._hasPrevGyro
+      ? hypot3(rawGx - this._prevGx, rawGy - this._prevGy, rawGz - this._prevGz) / dtSec
+      : 0;
+    this._prevGx = rawGx;
+    this._prevGy = rawGy;
+    this._prevGz = rawGz;
+    this._hasPrevGyro = true;
+
+    const c1x = wy * this._g.z - wz * this._g.y;
+    const c1y = wz * this._g.x - wx * this._g.z;
+    const c1z = wx * this._g.y - wy * this._g.x;
+    const c2x = wy * c1z - wz * c1y;
+    const c2y = wz * c1x - wx * c1z;
+    const c2z = wx * c1y - wy * c1x;
+    this._g.x = this._g.x - c1x * dtSec + 0.5 * c2x * dtSec * dtSec;
+    this._g.y = this._g.y - c1y * dtSec + 0.5 * c2y * dtSec * dtSec;
+    this._g.z = this._g.z - c1z * dtSec + 0.5 * c2z * dtSec * dtSec;
+
+    const muNorm = Math.max(0, Math.min(1, 1 - Math.abs(an - 1) / 0.15));
+    const alphaRatio = alphaDps2 / 1200;
+    const muAlpha = 1 / (1 + alphaRatio * alphaRatio);
+    const muA = muNorm * muAlpha;
+    if (muA > 0) {
+      const tau = this._parked ? 0.5 : GRAVITY_TRIM_TAU_S;
+      const k = muA * (1 - Math.exp(-dtSec / tau));
       this._g.x += k * (ax / an - this._g.x);
       this._g.y += k * (ay / an - this._g.y);
       this._g.z += k * (az / an - this._g.z);
@@ -404,56 +541,221 @@ export class OarAngleTracker {
     this._g.z /= gn;
   }
 
-  _verticalRate(eng) {
+  _updateShaftFromRecovery(eng, rawOmegaVert) {
+    const gxW = (Number.isFinite(eng.gx) ? eng.gx : 0) - this._gyroBias.x;
+    const gyW = (Number.isFinite(eng.gy) ? eng.gy : 0) - this._gyroBias.y;
+    const gzW = (Number.isFinite(eng.gz) ? eng.gz : 0) - this._gyroBias.z;
+    const wNorm = hypot3(gxW, gyW, gzW);
     const gn = hypot3(this._g.x, this._g.y, this._g.z);
+    const gx = this._g.x / gn;
+    const gy = this._g.y / gn;
+    const gz = this._g.z / gn;
+    let updated = false;
+    const oldRaw = featherDegFromShaft(this._g, this._shaftVec, this._shaftAxis);
+
+    if (wNorm > 95 && Math.abs(rawOmegaVert) < 0.55 * wNorm) {
+      const ux = gxW / wNorm;
+      const uy = gyW / wNorm;
+      const uz = gzW / wNorm;
+      const rawDot = ux * this._shaftVec.x + uy * this._shaftVec.y + uz * this._shaftVec.z;
+      if (Math.abs(rawDot) > 0.65) {
+        const alpha = 0.20;
+        if (rawDot > 0) {
+          if (this._shaftPosN === 0) {
+            this._shaftPos = { x: ux, y: uy, z: uz };
+          } else {
+            const bx = this._shaftPos.x + alpha * (ux - this._shaftPos.x);
+            const by = this._shaftPos.y + alpha * (uy - this._shaftPos.y);
+            const bz = this._shaftPos.z + alpha * (uz - this._shaftPos.z);
+            const bn = hypot3(bx, by, bz);
+            this._shaftPos = { x: bx / bn, y: by / bn, z: bz / bn };
+          }
+          this._shaftPosN += 1;
+        } else {
+          const nx = -ux;
+          const ny = -uy;
+          const nz = -uz;
+          if (this._shaftNegN === 0) {
+            this._shaftNeg = { x: nx, y: ny, z: nz };
+          } else {
+            const bx = this._shaftNeg.x + alpha * (nx - this._shaftNeg.x);
+            const by = this._shaftNeg.y + alpha * (ny - this._shaftNeg.y);
+            const bz = this._shaftNeg.z + alpha * (nz - this._shaftNeg.z);
+            const bn = hypot3(bx, by, bz);
+            this._shaftNeg = { x: bx / bn, y: by / bn, z: bz / bn };
+          }
+          this._shaftNegN += 1;
+        }
+        if (this._shaftPosN >= 5 && this._shaftNegN >= 5) {
+          const posDotNeg =
+            this._shaftPos.x * this._shaftNeg.x +
+            this._shaftPos.y * this._shaftNeg.y +
+            this._shaftPos.z * this._shaftNeg.z;
+          const sx = this._shaftPos.x + this._shaftNeg.x;
+          const sy = this._shaftPos.y + this._shaftNeg.y;
+          const sz = this._shaftPos.z + this._shaftNeg.z;
+          const sn = hypot3(sx, sy, sz);
+          const candX = sx / sn;
+          const candY = sy / sn;
+          const candZ = sz / sn;
+          const sDotG = candX * gx + candY * gy + candZ * gz;
+          if (posDotNeg > 0.60 && Math.abs(sDotG) < 0.35) {
+            this._shaftVec = { x: candX, y: candY, z: candZ };
+            this._shaftConfident = true;
+            updated = true;
+          }
+        }
+      }
+    }
+
+    if (!updated && !this._shaftConfident) {
+      const wDotG = gxW * gx + gyW * gy + gzW * gz;
+      const wpx = gxW - wDotG * gx;
+      const wpy = gyW - wDotG * gy;
+      const wpz = gzW - wDotG * gz;
+      const wpNorm = Math.sqrt(wpx * wpx + wpy * wpy + wpz * wpz);
+      if (wpNorm <= 95 || Math.abs(rawOmegaVert) >= 0.45 * wpNorm) return;
+      let dx = wpx / wpNorm;
+      let dy = wpy / wpNorm;
+      let dz = wpz / wpNorm;
+      let dot = dx * this._shaftVec.x + dy * this._shaftVec.y + dz * this._shaftVec.z;
+      if (dot < 0) {
+        dx = -dx;
+        dy = -dy;
+        dz = -dz;
+        dot = -dot;
+      }
+      if (dot <= 0.75) return;
+      const bx = this._shaftVec.x + 0.08 * (dx - this._shaftVec.x);
+      const by = this._shaftVec.y + 0.08 * (dy - this._shaftVec.y);
+      const bz = this._shaftVec.z + 0.08 * (dz - this._shaftVec.z);
+      const bn = hypot3(bx, by, bz);
+      this._shaftVec = { x: bx / bn, y: by / bn, z: bz / bn };
+      updated = true;
+    }
+
+    if (updated && this._angleRef !== "none") {
+      const newRaw = featherDegFromShaft(this._g, this._shaftVec, this._shaftAxis);
+      this._featherRef = wrap180(this._featherRef + wrap180(newRaw - oldRaw));
+    }
+  }
+
+  _rawGravityRate(eng) {
+    const gn = hypot3(this._g.x, this._g.y, this._g.z);
+    const gxW = (Number.isFinite(eng.gx) ? eng.gx : 0) - this._gyroBias.x;
+    const gyW = (Number.isFinite(eng.gy) ? eng.gy : 0) - this._gyroBias.y;
+    const gzW = (Number.isFinite(eng.gz) ? eng.gz : 0) - this._gyroBias.z;
     return (
       (this.sign *
-        ((eng.gx || 0) * this._g.x +
-          (eng.gy || 0) * this._g.y +
-          (eng.gz || 0) * this._g.z)) /
+        (gxW * this._g.x + gyW * this._g.y + gzW * this._g.z)) /
       gn
     );
   }
 
-  _noteStillBias(eng, dtSec, dtOk, omegaVertRaw) {
+  _verticalRate(eng) {
+    const gn = hypot3(this._g.x, this._g.y, this._g.z);
+    const gxB = this._g.x / gn;
+    const gyB = this._g.y / gn;
+    const gzB = this._g.z / gn;
+    const gxW = (Number.isFinite(eng.gx) ? eng.gx : 0) - this._gyroBias.x;
+    const gyW = (Number.isFinite(eng.gy) ? eng.gy : 0) - this._gyroBias.y;
+    const gzW = (Number.isFinite(eng.gz) ? eng.gz : 0) - this._gyroBias.z;
+    const wDotG = gxW * gxB + gyW * gyB + gzW * gzB;
+    if (this._shaftConfident) {
+      const c =
+        gxB * this._shaftVec.x +
+        gyB * this._shaftVec.y +
+        gzB * this._shaftVec.z;
+      if (Math.abs(c) < 0.35) {
+        const wDotS =
+          gxW * this._shaftVec.x +
+          gyW * this._shaftVec.y +
+          gzW * this._shaftVec.z;
+        const denom = 1 - c * c;
+        return (this.sign * (wDotG - c * wDotS)) / denom;
+      }
+    }
+    return this.sign * wDotG;
+  }
+
+  _noteStillBias(eng, dtSec, dtOk) {
     if (!dtOk) return;
-    const an = hypot3(
-      Number.isFinite(eng.ax) ? eng.ax : 0,
-      Number.isFinite(eng.ay) ? eng.ay : 0,
-      Number.isFinite(eng.az) ? eng.az : 1
-    );
+    const ax = Number.isFinite(eng.ax) ? eng.ax : 0;
+    const ay = Number.isFinite(eng.ay) ? eng.ay : 0;
+    const az = Number.isFinite(eng.az) ? eng.az : 1;
+    const gx = Number.isFinite(eng.gx) ? eng.gx : 0;
+    const gy = Number.isFinite(eng.gy) ? eng.gy : 0;
+    const gz = Number.isFinite(eng.gz) ? eng.gz : 0;
+    const an = hypot3(ax, ay, az);
     const accelStill = Math.abs(an - 1) < 0.12;
-    const mean = this._stillN > 0 ? this._stillSum / this._stillN : omegaVertRaw;
+    const mx = this._stillN > 0 ? this._stillSumX / this._stillN : gx;
+    const my = this._stillN > 0 ? this._stillSumY / this._stillN : gy;
+    const mz = this._stillN > 0 ? this._stillSumZ / this._stillN : gz;
     const steady =
-      Math.abs(omegaVertRaw) < 50 &&
-      (this._stillN === 0 || Math.abs(omegaVertRaw - mean) < 6);
+      Math.abs(gx) < STILL_GYRO_MAX_DPS &&
+      Math.abs(gy) < STILL_GYRO_MAX_DPS &&
+      Math.abs(gz) < STILL_GYRO_MAX_DPS &&
+      (this._stillN === 0 ||
+        (Math.abs(gx - mx) < 6 &&
+          Math.abs(gy - my) < 6 &&
+          Math.abs(gz - mz) < 6));
     if (accelStill && steady) {
       this._stillSec += dtSec;
-      this._stillSum += omegaVertRaw;
+      this._stillSumX += gx;
+      this._stillSumY += gy;
+      this._stillSumZ += gz;
       this._stillN += 1;
       if (this._stillSec >= 0.5 && this._stillN > 0) {
-        this._omegaBias = this._clampBias(this._stillSum / this._stillN);
+        this._gyroBias = {
+          x: this._clampBias(this._stillSumX / this._stillN),
+          y: this._clampBias(this._stillSumY / this._stillN),
+          z: this._clampBias(this._stillSumZ / this._stillN),
+        };
+        this._omegaBias = 0;
         this._parked = true;
       }
     } else {
       this._stillSec = 0;
-      this._stillSum = 0;
+      this._stillSumX = 0;
+      this._stillSumY = 0;
+      this._stillSumZ = 0;
       this._stillN = 0;
       this._parked = false;
     }
   }
 
-  _absorbWalk(errDeg, catchT) {
-    if (this._prevLockedCatchT != null) {
-      const periodSec = (catchT - this._prevLockedCatchT) / 1000;
-      if (periodSec > 0.4 && periodSec < 8) {
-        const implied = errDeg / periodSec;
-        this._omegaBias = this._clampBias(
-          this._omegaBias + 0.5 * (implied - this._omegaBias)
-        );
+  _absorbCycleDrift({ catchT, catchRaw, finishT, finishRaw }) {
+    let agreedRaw = 0;
+    const prevCT = this._prevLockedCatchT;
+    const prevCR = this._prevLockedCatchRaw;
+    const prevFT = this._prevLockedFinishT;
+    const prevFR = this._prevLockedFinishRaw;
+    if (prevCT != null && prevCR != null && prevFT != null && prevFR != null) {
+      const periodC = (catchT - prevCT) / 1000;
+      const periodF = (finishT - prevFT) / 1000;
+      if (periodC > 0.4 && periodC < 8 && periodF > 0.4 && periodF < 8) {
+        const dCatchRaw = catchRaw - prevCR;
+        const dFinishRaw = finishRaw - prevFR;
+        if (dCatchRaw * dFinishRaw > 0) {
+          agreedRaw =
+            (dCatchRaw > 0 ? 1 : -1) *
+            Math.min(Math.abs(dCatchRaw), Math.abs(dFinishRaw));
+        }
+        const dBc = dCatchRaw / periodC;
+        const dBf = dFinishRaw / periodF;
+        if (dBc * dBf > 0) {
+          const agreed =
+            (dBc > 0 ? 1 : -1) * Math.min(Math.abs(dBc), Math.abs(dBf));
+          const step = Math.max(-2.5, Math.min(2.5, agreed));
+          this._omegaBias = this._clampBias(this._omegaBias + 0.55 * step);
+        }
       }
     }
     this._prevLockedCatchT = catchT;
+    this._prevLockedCatchRaw = catchRaw;
+    this._prevLockedFinishT = finishT;
+    this._prevLockedFinishRaw = finishRaw;
+    return agreedRaw;
   }
 
   _arcFloor() {
@@ -514,7 +816,7 @@ export class OarAngleTracker {
    * nominal rig midpoint, and set feather 0 to the squared drive.
    * CrewSync keeps these event objects, so the shift has to land on them.
    */
-  _autoCentre(finishEvent) {
+  _autoCentre(finishEvent, finishRaw) {
     const mid = 0.5 * (this.lastCatch.theta + finishEvent.theta);
     const shift = mid - this._nominalCentre;
     this._dc += shift;
@@ -528,7 +830,10 @@ export class OarAngleTracker {
     }
     this.lastCatch.feather = wrap180(this.lastCatch.feather - this._featherRef);
     finishEvent.feather = wrap180(finishEvent.feather - this._featherRef);
-    this.feather = wrap180(featherDeg(this._g, this._shaftAxis) - this._featherRef);
+    this.feather = wrap180(
+      featherDegFromShaft(this._g, this._shaftVec, this._shaftAxis) -
+        this._featherRef
+    );
     this._thetaAtPeak -= shift;
     this._midRef = this._nominalCentre;
     this._lastWalk = 0;
@@ -536,33 +841,83 @@ export class OarAngleTracker {
     this.lastCatch.ref = "auto";
     finishEvent.ref = "auto";
     this._prevLockedCatchT = this.lastCatch.t;
-    this._rememberArc(Math.abs(finishEvent.theta - this.lastCatch.theta));
+    this._prevLockedCatchRaw = this._lastCatchRaw;
+    this._prevLockedFinishT = finishEvent.t;
+    this._prevLockedFinishRaw = finishRaw;
+    const arc = Math.abs(finishEvent.theta - this.lastCatch.theta);
+    this._autoCentredArc = arc;
+    this._autoStrokes = 1;
+    this._rememberArc(arc);
   }
 
-  _lockStrokeDc(finishEvent) {
+  _lockStrokeDc(finishEvent, finishRaw) {
     if (!this.lastCatch) return;
     if (this._angleRef === "none") {
-      this._autoCentre(finishEvent);
+      this._autoCentre(finishEvent, finishRaw);
       return;
     }
     const mid = 0.5 * (this.lastCatch.theta + finishEvent.theta);
+    const arc = Math.abs(finishEvent.theta - this.lastCatch.theta);
+    if (
+      this._angleRef === "auto" &&
+      this._autoStrokes < 5 &&
+      this._autoCentredArc < 65 &&
+      arc > 1.25 * this._autoCentredArc
+    ) {
+      const shift = mid - this._nominalCentre;
+      this._dc += shift;
+      this._dcTarget += shift;
+      this.theta -= shift;
+      this.lastCatch.theta -= shift;
+      finishEvent.theta -= shift;
+      this._thetaAtPeak -= shift;
+      this._midRef = this._nominalCentre;
+      this._lastWalk = 0;
+      this._autoCentredArc = arc;
+      this._autoStrokes += 1;
+      this._prevLockedCatchT = this.lastCatch.t;
+      this._prevLockedCatchRaw = this._lastCatchRaw;
+      this._prevLockedFinishT = finishEvent.t;
+      this._prevLockedFinishRaw = finishRaw;
+      this._rememberArc(arc);
+      return;
+    }
     if (this._midRef == null) {
       this._midRef = mid;
       this._lastWalk = 0;
       this._prevLockedCatchT = this.lastCatch.t;
-      this._rememberArc(Math.abs(finishEvent.theta - this.lastCatch.theta));
+      this._prevLockedCatchRaw = this._lastCatchRaw;
+      this._prevLockedFinishT = finishEvent.t;
+      this._prevLockedFinishRaw = finishRaw;
+      this._rememberArc(arc);
+      return;
+    }
+    const agreedRaw = this._absorbCycleDrift({
+      catchT: this.lastCatch.t,
+      catchRaw: this._lastCatchRaw ?? finishRaw,
+      finishT: finishEvent.t,
+      finishRaw,
+    });
+    if (this._angleRef === "zero") {
+      this._lastWalk = agreedRaw;
+      if (agreedRaw !== 0) {
+        this._dcTarget += Math.max(-8, Math.min(8, agreedRaw));
+      }
+      this._midRef = mid;
+      this._dcStrokes += 1;
+      this._rememberArc(arc);
       return;
     }
     const err = mid - this._midRef;
     this._lastWalk = err;
-    this._absorbWalk(err, this.lastCatch.t);
     /* Target only; _dc leaks during the next drive so recovery does not jump. */
     this._dcTarget += DC_ALPHA * err;
     this._dcStrokes += 1;
-    this._rememberArc(Math.abs(finishEvent.theta - this.lastCatch.theta));
+    this._autoStrokes += 1;
+    this._rememberArc(arc);
   }
 
-  _maybeEvent(t, tOmega, theta, omega) {
+  _maybeEvent(t, tOmega, theta, omega, prevRaw) {
     this.peakAbsOmega = Math.max(this.peakAbsOmega, Math.abs(omega));
     if (this._tOmega == null) return null;
 
@@ -576,6 +931,7 @@ export class OarAngleTracker {
     if (this._expect === "finish" && type === "catch" &&
         t - this.lastEventT > FINISH_TIMEOUT_MS) {
       this._expect = "catch";
+      this._recentArcs.length = 0;
     }
     if (type !== this._expect) return null;
 
@@ -584,8 +940,12 @@ export class OarAngleTracker {
     const fracT =
       Math.abs(dtSample) > 1e-9 ? (tCross - this.lastT) / dtSample : 0;
     const u = Math.max(0, Math.min(1, fracT));
-    const thetaCross = this.lastTheta + u * (theta - this.lastTheta);
+    const thetaCross =
+      this._source === "gyro" && dtSample > 1e-9 && dtSample <= 50
+        ? this.lastTheta + 0.5 * this.lastOmega * u * (dtSample / 1000)
+        : this.lastTheta + u * (theta - this.lastTheta);
     const featherCross = this.lastFeather + u * (this.feather - this.lastFeather);
+    const rawCross = prevRaw + u * (this._raw - prevRaw);
     if (type === "catch" && this._midRef != null && !(thetaCross < this._midRef)) {
       return null;
     }
@@ -605,10 +965,17 @@ export class OarAngleTracker {
     if (type === "catch") {
       if (this._angleRef === "none") {
         this._shaftAxis = pickShaftAxis(this._g);
+        this._shaftVec = initialShaftVector(this._g, this._shaftAxis);
+        this._shaftPos = { ...this._shaftVec };
+        this._shaftNeg = { ...this._shaftVec };
+        this._shaftPosN = 0;
+        this._shaftNegN = 0;
+        this._shaftConfident = false;
         this._featherSin = 0;
         this._featherCos = 0;
         this._featherN = 0;
       }
+      this._lastCatchRaw = rawCross;
       this.lastCatch = event;
       this._awaitingFeather = false;
       this._resetDriveStats();
@@ -617,7 +984,7 @@ export class OarAngleTracker {
       this._thetaAtPeak = thetaCross;
     } else {
       this.lastFinish = event;
-      this._lockStrokeDc(event);
+      this._lockStrokeDc(event, rawCross);
       this._stampDrive(event);
       const leaked = this._scoreDriveLeak();
       this._awaitingFeather = this._featherTrusted && !leaked;
@@ -678,10 +1045,17 @@ export class OarAngleTracker {
     } else if (this.zeroed && this._source === "gyro" && walk < 8) {
       confidence = "high";
     } else if (this.zeroed) confidence = "ok";
+    const gn = hypot3(this._g.x, this._g.y, this._g.z);
+    const verticalGyroBias =
+      (this.sign *
+        (this._gyroBias.x * this._g.x +
+          this._gyroBias.y * this._g.y +
+          this._gyroBias.z * this._g.z)) /
+      gn;
     return {
       theta: this.theta,
       omegaVert: this.omegaVert,
-      omegaBias: this._omegaBias,
+      omegaBias: this._omegaBias + verticalGyroBias,
       zeroed: this.zeroed,
       angleRef: this._angleRef,
       lastCatch: this.lastCatch,

@@ -25,6 +25,12 @@ export const STROKE_CSV_COLUMNS =
   "crew_finish_spread_ms,in_sync,match_quality,spm,timebase_rms_ms,clock_status,angle_ref,spm_avg5," +
   "drive_ms,recovery_ms,drive_ratio,peak_omega_dps,theta_at_peak_deg,tip_speed_mps,drive_index";
 
+export function matchEarlySlackMs(periodMs) {
+  const p = Number(periodMs);
+  if (!Number.isFinite(p) || p < 400) return MATCH_EARLY_SLACK_MS;
+  return Math.min(150, Math.max(MATCH_EARLY_SLACK_MS, 0.1 * p));
+}
+
 export function matchLateCapMs(periodMs) {
   const p = Number(periodMs);
   if (!Number.isFinite(p) || p < 400) return MATCH_MAX_LATE_MS;
@@ -299,9 +305,10 @@ export class CrewSync {
 
   _buildStroke(refCatch) {
     const period = this._periodMs();
+    const earlySlack = matchEarlySlackMs(period);
     const lateCap = matchLateCapMs(period);
     const driveMs = driveWindowMs(period);
-    const tMin = refCatch.t - MATCH_EARLY_SLACK_MS;
+    const tMin = refCatch.t - earlySlack;
     const tMax = refCatch.t + lateCap;
     const used = this._lastUsedCatchT();
     const seats = [];

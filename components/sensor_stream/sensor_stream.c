@@ -7,6 +7,7 @@
 #include "board_pins.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h" // IWYU pragma: keep
 #include "freertos/queue.h"
@@ -36,6 +37,11 @@ static volatile bool s_rate_dirty;
 static volatile uint32_t s_dropped;
 static volatile uint32_t s_drdy_count;
 static volatile uint32_t s_sample_index;
+static volatile uint64_t s_last_drdy_us;
+static portMUX_TYPE s_sync_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_latest_sample_index;
+static uint64_t s_latest_sample_us;
+static bool s_latest_sample_valid;
 static sensor_stream_sample_cb_t s_cb;
 static void *s_cb_ctx;
 static sensor_proto_meta_t s_meta;
@@ -88,6 +94,7 @@ static void IRAM_ATTR imu_drdy_isr(void *arg)
     if (!s_enabled || !task) {
         return;
     }
+    s_last_drdy_us = (uint64_t)esp_timer_get_time();
     s_drdy_count++;
     BaseType_t higher_priority_woken = pdFALSE;
     xTaskNotifyFromISR(task, TASK_NOTIFY_DRDY, eSetBits,
@@ -185,6 +192,7 @@ static void stream_task(void *arg)
             }
         }
         last_drdy_count = drdy_count;
+        uint64_t drdy_us = s_last_drdy_us;
         qmi8658_raw_t imu = {0};
         esp_err_t e1 = qmi8658_read_raw(&imu);
 
@@ -194,6 +202,11 @@ static void stream_task(void *arg)
          */
         uint32_t index = s_sample_index++;
         if (e1 == ESP_OK) {
+            taskENTER_CRITICAL(&s_sync_mux);
+            s_latest_sample_index = index;
+            s_latest_sample_us = drdy_us;
+            s_latest_sample_valid = true;
+            taskEXIT_CRITICAL(&s_sync_mux);
             float dt = s_applied_rate_hz
                 ? (float)slots / (float)s_applied_rate_hz
                 : 0.002f;
@@ -280,6 +293,12 @@ esp_err_t sensor_stream_init(void)
     s_rate_dirty = false;
     s_drdy_count = 0;
     s_sample_index = 0;
+    s_last_drdy_us = 0;
+    taskENTER_CRITICAL(&s_sync_mux);
+    s_latest_sample_index = 0;
+    s_latest_sample_us = 0;
+    s_latest_sample_valid = false;
+    taskEXIT_CRITICAL(&s_sync_mux);
     s_meta = (sensor_proto_meta_t){
         .ver = SENSOR_PROTO_FORMAT_VER,
         .rate_hz = sensor_proto_rate_to_wire(SENSOR_PROTO_RATE_LIVE_HZ),
@@ -424,6 +443,23 @@ uint32_t sensor_stream_dropped_count(void)
 uint32_t sensor_stream_sample_index(void)
 {
     return s_sample_index;
+}
+
+bool sensor_stream_get_sync_latch(uint32_t *out_sample_index, uint64_t *out_drdy_us)
+{
+    bool valid;
+    taskENTER_CRITICAL(&s_sync_mux);
+    valid = s_latest_sample_valid;
+    if (valid) {
+        if (out_sample_index) {
+            *out_sample_index = s_latest_sample_index;
+        }
+        if (out_drdy_us) {
+            *out_drdy_us = s_latest_sample_us;
+        }
+    }
+    taskEXIT_CRITICAL(&s_sync_mux);
+    return valid;
 }
 
 esp_err_t sensor_stream_get_meta(sensor_proto_meta_t *out)

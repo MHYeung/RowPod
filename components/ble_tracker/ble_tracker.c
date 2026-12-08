@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h" // IWYU pragma: keep
+#include "freertos/semphr.h"
 #include "host/ble_hs.h"
 #include "host/ble_gap.h"
 #include "host/ble_att.h"
@@ -46,6 +47,9 @@ static const ble_uuid128_t uuid_motion_data_fused =
 static const ble_uuid128_t uuid_motion_summary =
     BLE_UUID128_INIT(0x00, 0x4f, 0xd5, 0xe6, 0xb2, 0x4b, 0x86, 0x9b,
                      0x71, 0x4f, 0x2f, 0x2b, 0x05, 0x10, 0x7e, 0x9b);
+static const ble_uuid128_t uuid_motion_angle =
+    BLE_UUID128_INIT(0x00, 0x4f, 0xd5, 0xe6, 0xb2, 0x4b, 0x86, 0x9b,
+                     0x71, 0x4f, 0x2f, 0x2b, 0x06, 0x10, 0x7e, 0x9b);
 
 static const ble_uuid128_t uuid_cfg_svc =
     BLE_UUID128_INIT(0x00, 0x4f, 0xd5, 0xe6, 0xb2, 0x4b, 0x86, 0x9b,
@@ -93,9 +97,12 @@ static uint16_t s_data_val_handle;
 static uint16_t s_data_v16_val_handle;
 static uint16_t s_data_fused_val_handle;
 static uint16_t s_summary_val_handle;
+static uint16_t s_angle_val_handle;
 static uint16_t s_coach_val_handle;
 static bool s_summary_subscribed;
+static volatile bool s_angle_subscribed;
 static uint8_t s_summary[SENSOR_PROTO_SUMMARY_LEN];
+static uint8_t s_angle[SENSOR_PROTO_ANGLE_LEN];
 static uint16_t s_meta_val_handle;
 static uint16_t s_info_val_handle;
 static uint16_t s_name_val_handle;
@@ -149,6 +156,20 @@ static uint16_t s_epoch_rate_hz;
 #define CONN_UPDATE_MAX_TRIES  3
 
 static struct ble_npl_event s_notify_ev;
+static struct ble_npl_event s_summary_ev;
+static struct ble_npl_event s_angle_ev;
+static portMUX_TYPE s_summary_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_angle_mux = portMUX_INITIALIZER_UNLOCKED;
+static rowing_stroke_t s_pending_stroke;
+static bool s_summary_pending;
+static rowing_live_t s_pending_angle;
+static bool s_angle_pending;
+/* 56 Hz / 4 = 14 Hz. Touched only on the sensor task. */
+static uint8_t s_angle_div;
+/* Mutex (not spinlock) guards s_rowing_metrics state shared between sensor_stream's
+ * stream_task (feed_rowing) and NimBLE host_task (cfg_access). */
+static StaticSemaphore_t s_rowing_mutex_buf;
+static SemaphoreHandle_t s_rowing_mutex;
 static sensor_proto_sample_t s_frame_queue[FRAME_QUEUE_DEPTH];
 static sensor_proto_sample_t s_retry_batch[BATCH_MAX_FRAMES];
 static portMUX_TYPE s_frame_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -156,6 +177,7 @@ static uint16_t s_frame_head;
 static uint16_t s_frame_tail;
 static uint16_t s_frame_count;
 static uint16_t s_att_mtu = BLE_ATT_MTU_DFLT;
+static bool s_mtu_requested;
 static uint8_t s_retry_count;
 /* Frames per notify the host proved it receives (0 = no cap). Written by the
  * session-command handler, read by the sensor task: one byte, no lock. */
@@ -279,7 +301,7 @@ static void set_ui_state(ui_state_t state)
 static void apply_stream_state(void)
 {
     bool motion = motion_any_subscribed();
-    bool coach = s_summary_subscribed && s_stream_requested;
+    bool coach = (s_summary_subscribed || s_angle_subscribed) && s_stream_requested;
     s_notify_enabled = motion && s_stream_requested;
     sensor_stream_set_fusion_enabled(s_motion_fused_subscribed);
     sensor_stream_set_enabled(s_notify_enabled || coach);
@@ -367,6 +389,27 @@ static int on_mtu_exchanged(uint16_t conn_handle,
     return 0;
 }
 
+/* Hosts that read capabilities or subscribe raw motion can answer an ATT MTU
+ * request. A coach that never does either must not be asked: an unanswered
+ * request is dropped by the 30 s GATT timer. */
+static void request_large_mtu(void)
+{
+    if (s_mtu_requested || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    if (s_att_mtu > BLE_ATT_MTU_DFLT) {
+        s_mtu_requested = true;
+        return;
+    }
+    int rc = ble_gattc_exchange_mtu(s_conn_handle, on_mtu_exchanged, NULL);
+    if (rc == 0 || rc == BLE_HS_EALREADY) {
+        s_mtu_requested = true;
+        return;
+    }
+    ESP_LOGW(TAG, "ATT MTU exchange request rc=%d", rc);
+    refresh_att_mtu();
+}
+
 static void fill_caps(sensor_proto_caps_t *caps)
 {
     refresh_att_mtu();
@@ -376,7 +419,7 @@ static void fill_caps(sensor_proto_caps_t *caps)
         SENSOR_PROTO_CAP_FLAG_V1_FRAME | SENSOR_PROTO_CAP_FLAG_V16_FRAME |
         SENSOR_PROTO_CAP_FLAG_DRAIN_BARRIER | SENSOR_PROTO_CAP_FLAG_APPLIED_RATE |
         SENSOR_PROTO_CAP_FLAG_32BIT_SEQ | SENSOR_PROTO_CAP_FLAG_FUSED_FRAME |
-        SENSOR_PROTO_CAP_FLAG_COACH_SUMMARY;
+        SENSOR_PROTO_CAP_FLAG_COACH_SUMMARY | SENSOR_PROTO_CAP_FLAG_COACH_ANGLE;
     caps->rate_mask = SENSOR_PROTO_RATE_MASK_56 | SENSOR_PROTO_RATE_MASK_112 |
                       SENSOR_PROTO_RATE_MASK_224 | SENSOR_PROTO_RATE_MASK_448;
     caps->max_batch_frames = BATCH_MAX_FRAMES;
@@ -592,6 +635,10 @@ static int motion_access(uint16_t conn_handle, uint16_t attr_handle,
         return os_mbuf_append(ctxt->om, s_summary, sizeof(s_summary)) == 0
                    ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
+    if (attr_handle == s_angle_val_handle) {
+        return os_mbuf_append(ctxt->om, s_angle, sizeof(s_angle)) == 0
+                   ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
     return BLE_ATT_ERR_UNLIKELY;
 }
 
@@ -713,6 +760,10 @@ static int cfg_access(uint16_t conn_handle, uint16_t attr_handle,
             return BLE_ATT_ERR_UNLIKELY;
         }
         rowing_calib_t cal;
+        if (s_rowing_mutex) {
+            xSemaphoreTake(s_rowing_mutex, portMAX_DELAY);
+        }
+        int err_rc = 0;
         if (buf[0] == SENSOR_PROTO_COACH_ZERO) {
             rowing_metrics_zero();
         } else if (buf[0] == SENSOR_PROTO_COACH_SET_SIGN && n >= 2) {
@@ -720,9 +771,17 @@ static int cfg_access(uint16_t conn_handle, uint16_t attr_handle,
         } else if (buf[0] == SENSOR_PROTO_COACH_CLEAR) {
             rowing_metrics_clear();
         } else {
-            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            err_rc = BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
-        rowing_metrics_get_calib(&cal);
+        if (err_rc == 0) {
+            rowing_metrics_get_calib(&cal);
+        }
+        if (s_rowing_mutex) {
+            xSemaphoreGive(s_rowing_mutex);
+        }
+        if (err_rc != 0) {
+            return err_rc;
+        }
         (void)device_config_set_oar(cal.sign, cal.zeroed, cal.shaft_axis, cal.feather_ddeg);
         return 0;
     }
@@ -749,8 +808,12 @@ static int cfg_access(uint16_t conn_handle, uint16_t attr_handle,
         uint8_t wire[SENSOR_PROTO_CFG_CAPS_LEN] = {0};
         fill_caps(&caps);
         sensor_proto_pack_caps(wire, &caps);
-        return os_mbuf_append(ctxt->om, wire, sizeof(wire)) == 0
-                   ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        int rc = os_mbuf_append(ctxt->om, wire, sizeof(wire)) == 0
+                     ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        if (rc == 0) {
+            request_large_mtu();
+        }
+        return rc;
     }
 
     if (attr_handle == s_name_val_handle) {
@@ -942,9 +1005,21 @@ static int cfg_access(uint16_t conn_handle, uint16_t attr_handle,
             memcpy(&client_ms, req, sizeof(client_ms));
             uint64_t device_us = (uint64_t)esp_timer_get_time();
             uint32_t sample_index = sensor_stream_sample_index();
-            sensor_proto_sample_t sample = {0};
-            if (sensor_stream_get_latest(&sample) == ESP_OK) {
-                sample_index = sample.sample_index;
+            uint64_t drdy_us = 0;
+            if (sensor_stream_get_sync_latch(&sample_index, &drdy_us)) {
+                uint16_t rate = sensor_stream_get_applied_rate_hz();
+                if (sensor_stream_is_enabled() && rate > 0 && device_us >= drdy_us) {
+                    uint64_t period_us = 1000000ULL / (uint64_t)rate;
+                    uint64_t age_us = device_us - drdy_us;
+                    if (age_us * 2ULL >= period_us && age_us < 2ULL * period_us) {
+                        sample_index += 1;
+                    }
+                }
+            } else {
+                sensor_proto_sample_t sample = {0};
+                if (sensor_stream_get_latest(&sample) == ESP_OK) {
+                    sample_index = sample.sample_index;
+                }
             }
             memset(s_sync_rsp, 0, sizeof(s_sync_rsp));
             memcpy(&s_sync_rsp[0], &client_ms, sizeof(client_ms));
@@ -1012,6 +1087,12 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .access_cb = motion_access,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &s_summary_val_handle,
+            },
+            {
+                .uuid = &uuid_motion_angle.u,
+                .access_cb = motion_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = &s_angle_val_handle,
             },
             { 0 },
         },
@@ -1303,30 +1384,102 @@ static int16_t deg_to_ddeg(float deg)
     return (int16_t)lroundf(v);
 }
 
-static void on_stroke(const rowing_stroke_t *stroke)
+static void queue_live_angle(const rowing_live_t *live)
 {
-    if (!stroke) {
+    taskENTER_CRITICAL(&s_angle_mux);
+    s_pending_angle = *live;
+    s_angle_pending = true;
+    taskEXIT_CRITICAL(&s_angle_mux);
+    /* put() ignores an event that is already queued. The callback re-posts
+     * if a newer sample landed while it was packing the previous one. */
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_angle_ev);
+}
+
+static void angle_ev_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
+    rowing_live_t live;
+    bool have = false;
+    taskENTER_CRITICAL(&s_angle_mux);
+    if (s_angle_pending) {
+        live = s_pending_angle;
+        s_angle_pending = false;
+        have = true;
+    }
+    taskEXIT_CRITICAL(&s_angle_mux);
+    if (!have) {
+        return;
+    }
+    sensor_proto_angle_t pkt = {0};
+    pkt.ver = SENSOR_PROTO_ANGLE_VER;
+    if (live.zeroed) {
+        pkt.flags |= SENSOR_PROTO_ANGLE_FLAG_ZEROED;
+    }
+    if (live.feather_trusted) {
+        pkt.flags |= SENSOR_PROTO_ANGLE_FLAG_FEATHER;
+    }
+    if (live.in_drive) {
+        pkt.flags |= SENSOR_PROTO_ANGLE_FLAG_DRIVE;
+    }
+    if (live.ref_valid) {
+        pkt.flags |= SENSOR_PROTO_ANGLE_FLAG_REF_VALID;
+    }
+    pkt.theta_ddeg = deg_to_ddeg(live.theta_deg);
+    pkt.feather_ddeg = deg_to_ddeg(live.feather_deg);
+    pkt.omega_ddps = deg_to_ddeg(live.omega_dps);
+    pkt.sample_index = live.sample_index;
+    memcpy(s_angle, &pkt, sizeof(pkt));
+    if (s_angle_subscribed && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(s_angle, sizeof(s_angle));
+        if (om) {
+            int rc = ble_gatts_notify_custom(s_conn_handle, s_angle_val_handle, om);
+            if (rc != 0) {
+                ESP_LOGW(TAG, "angle notify rc=%d", rc);
+            }
+        }
+    }
+    taskENTER_CRITICAL(&s_angle_mux);
+    bool more = s_angle_pending;
+    taskEXIT_CRITICAL(&s_angle_mux);
+    if (more) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_angle_ev);
+    }
+}
+
+static void summary_ev_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
+    rowing_stroke_t stroke;
+    bool have = false;
+    taskENTER_CRITICAL(&s_summary_mux);
+    if (s_summary_pending) {
+        stroke = s_pending_stroke;
+        s_summary_pending = false;
+        have = true;
+    }
+    taskEXIT_CRITICAL(&s_summary_mux);
+    if (!have) {
         return;
     }
     sensor_proto_summary_t pkt = {0};
     pkt.ver = SENSOR_PROTO_SUMMARY_VER;
     pkt.flags = SENSOR_PROTO_SUMMARY_FLAG_VALID;
-    if (stroke->zeroed) {
+    if (stroke.zeroed) {
         pkt.flags |= SENSOR_PROTO_SUMMARY_FLAG_ZEROED;
     }
-    if (stroke->feather_trusted) {
+    if (stroke.feather_trusted) {
         pkt.flags |= SENSOR_PROTO_SUMMARY_FLAG_FEATHER;
     }
-    pkt.stroke_idx = stroke->stroke_idx;
-    pkt.sample_index = stroke->sample_index;
-    pkt.catch_ddeg = deg_to_ddeg(stroke->catch_deg);
-    pkt.finish_ddeg = deg_to_ddeg(stroke->finish_deg);
-    float arc = fabsf(stroke->arc_deg) * 10.0f;
+    pkt.stroke_idx = stroke.stroke_idx;
+    pkt.sample_index = stroke.sample_index;
+    pkt.catch_ddeg = deg_to_ddeg(stroke.catch_deg);
+    pkt.finish_ddeg = deg_to_ddeg(stroke.finish_deg);
+    float arc = fabsf(stroke.arc_deg) * 10.0f;
     if (arc > 65535.0f) {
         arc = 65535.0f;
     }
     pkt.arc_ddeg = (uint16_t)lroundf(arc);
-    float spm = stroke->spm * 10.0f;
+    float spm = stroke.spm * 10.0f;
     if (spm < 0.0f) {
         spm = 0.0f;
     }
@@ -1334,7 +1487,7 @@ static void on_stroke(const rowing_stroke_t *stroke)
         spm = 65535.0f;
     }
     pkt.spm_x10 = (uint16_t)lroundf(spm);
-    pkt.drive_ms = stroke->drive_ms;
+    pkt.drive_ms = stroke.drive_ms;
     uint16_t mv = 0;
     uint8_t pct = 255;
     if (battery_read(&mv, &pct) != ESP_OK) {
@@ -1355,6 +1508,18 @@ static void on_stroke(const rowing_stroke_t *stroke)
     }
 }
 
+static void on_stroke(const rowing_stroke_t *stroke)
+{
+    if (!stroke) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_summary_mux);
+    s_pending_stroke = *stroke;
+    s_summary_pending = true;
+    taskEXIT_CRITICAL(&s_summary_mux);
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_summary_ev);
+}
+
 static void feed_rowing(const sensor_proto_sample_t *sample)
 {
     uint16_t rate = sensor_stream_get_applied_rate_hz();
@@ -1372,8 +1537,24 @@ static void feed_rowing(const sensor_proto_sample_t *sample)
     float gx = (float)sample->gx / (float)meta.gyro_lsb_per_dps;
     float gy = (float)sample->gy / (float)meta.gyro_lsb_per_dps;
     float gz = (float)sample->gz / (float)meta.gyro_lsb_per_dps;
-    uint32_t t_ms = (uint32_t)(((uint64_t)sample->sample_index * 1000ull) / rate);
-    rowing_metrics_push(sample->sample_index, ax, ay, az, gx, gy, gz, t_ms, NULL);
+    double t_ms = (double)sample->sample_index * (1000.0 / (double)rate);
+    bool send_angle = false;
+    rowing_live_t live = {0};
+    if (s_rowing_mutex) {
+        xSemaphoreTake(s_rowing_mutex, portMAX_DELAY);
+    }
+    rowing_metrics_push_ms(sample->sample_index, ax, ay, az, gx, gy, gz, t_ms, NULL);
+    if (s_angle_subscribed && ++s_angle_div >= 4) {
+        s_angle_div = 0;
+        rowing_metrics_get_live(&live);
+        send_angle = true;
+    }
+    if (s_rowing_mutex) {
+        xSemaphoreGive(s_rowing_mutex);
+    }
+    if (send_angle) {
+        queue_live_angle(&live);
+    }
 }
 
 static void on_sample(const sensor_proto_sample_t *sample, void *ctx)
@@ -1461,17 +1642,16 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             if (rc != 0) {
                 ESP_LOGW(TAG, "data length request rc=%d", rc);
             }
-            /* Windows/Chrome often never initiate ATT MTU exchange; request it. */
-            rc = ble_gattc_exchange_mtu(s_conn_handle, on_mtu_exchanged, NULL);
-            if (rc != 0) {
-                ESP_LOGW(TAG, "ATT MTU exchange request rc=%d", rc);
-                refresh_att_mtu();
-            }
+            /* Windows/Chrome often never initiate ATT MTU exchange. Ask only
+             * after a host has shown it speaks GATT server (caps or motion). */
+            s_mtu_requested = false;
             s_advertising = false;
             s_motion_subscribed = false;
             s_motion_v16_subscribed = false;
             s_motion_fused_subscribed = false;
             s_summary_subscribed = false;
+            s_angle_subscribed = false;
+            s_angle_div = 0;
             s_stream_requested = true;
             s_notify_enabled = false;
             s_session_state = SENSOR_PROTO_STATE_IDLE;
@@ -1500,12 +1680,15 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnect reason=%d", event->disconnect.reason);
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        s_mtu_requested = false;
         frame_queue_reset();
         s_advertising = false;
         s_motion_subscribed = false;
         s_motion_v16_subscribed = false;
         s_motion_fused_subscribed = false;
         s_summary_subscribed = false;
+        s_angle_subscribed = false;
+        s_angle_div = 0;
         s_stream_requested = true;
         s_notify_enabled = false;
         s_session_state = SENSOR_PROTO_STATE_IDLE;
@@ -1532,6 +1715,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
             apply_stream_state();
             if (event->subscribe.cur_notify) {
+                request_large_mtu();
                 request_fast_conn_params();
             }
             notify_session_status();
@@ -1545,6 +1729,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
             apply_stream_state();
             if (event->subscribe.cur_notify) {
+                request_large_mtu();
                 request_fast_conn_params();
             }
             notify_session_status();
@@ -1558,6 +1743,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
             apply_stream_state();
             if (event->subscribe.cur_notify) {
+                request_large_mtu();
                 request_fast_conn_params();
             }
             notify_session_status();
@@ -1569,9 +1755,30 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 (void)set_stream_rate(SENSOR_PROTO_RATE_LIVE_HZ);
             }
             apply_stream_state();
+        } else if (event->subscribe.attr_handle == s_angle_val_handle) {
+            s_angle_subscribed = event->subscribe.cur_notify;
+            s_angle_div = 0;
+            ESP_LOGI(TAG, "coach angle notify %s",
+                     s_angle_subscribed ? "ON" : "OFF");
+            if (s_angle_subscribed && !motion_any_subscribed()) {
+                (void)set_stream_rate(SENSOR_PROTO_RATE_LIVE_HZ);
+            }
+            apply_stream_state();
+            if (s_angle_subscribed) {
+                rowing_live_t live = {0};
+                if (s_rowing_mutex) {
+                    xSemaphoreTake(s_rowing_mutex, portMAX_DELAY);
+                }
+                rowing_metrics_get_live(&live);
+                if (s_rowing_mutex) {
+                    xSemaphoreGive(s_rowing_mutex);
+                }
+                queue_live_angle(&live);
+            }
         } else if ((event->subscribe.attr_handle == s_status_val_handle ||
                     event->subscribe.attr_handle == s_status_v16_val_handle) &&
                    event->subscribe.cur_notify) {
+            request_large_mtu();
             notify_session_status();
         }
         break;
@@ -1683,6 +1890,16 @@ static esp_err_t init_stack(void)
         return ESP_FAIL;
     }
     ble_npl_event_init(&s_notify_ev, notify_ev_cb, NULL);
+    ble_npl_event_init(&s_summary_ev, summary_ev_cb, NULL);
+    ble_npl_event_init(&s_angle_ev, angle_ev_cb, NULL);
+    taskENTER_CRITICAL(&s_summary_mux);
+    s_summary_pending = false;
+    taskEXIT_CRITICAL(&s_summary_mux);
+    taskENTER_CRITICAL(&s_angle_mux);
+    s_angle_pending = false;
+    taskEXIT_CRITICAL(&s_angle_mux);
+    s_angle_subscribed = false;
+    s_angle_div = 0;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_notify_enabled = false;
     s_motion_subscribed = false;
@@ -1722,6 +1939,9 @@ static void host_task(void *param)
 
 esp_err_t ble_tracker_init(void)
 {
+    if (!s_rowing_mutex) {
+        s_rowing_mutex = xSemaphoreCreateMutexStatic(&s_rowing_mutex_buf);
+    }
     rowing_calib_t cal = {.sign = 1, .shaft_axis = 2};
     int8_t sign = 1;
     bool zeroed = false;

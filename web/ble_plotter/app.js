@@ -11,10 +11,13 @@ import {
   SESSION_START,
   SESSION_STOP,
   captureBatchFrames,
-  eulerFromQuat,
 } from "./protocol.js";
 import { MultiPlot } from "./plot.js";
-import { OrientationCube, attitudeFromSensors } from "./orientation.js";
+import {
+  LabAttitudeTracker,
+  OrientationCube,
+  attitudeFromSensors,
+} from "./orientation.js";
 import { CsvLogger } from "./csv_log.js";
 import { MagCalibrationStore } from "./mag_calibration.js";
 import { HyroxSession, HYROX_PROFILE } from "./hyrox.js";
@@ -91,6 +94,8 @@ try {
   });
   const plots = [plotAccel, plotGyro, plotMag];
   const cube = new OrientationCube(document.getElementById("plotCube"), { smooth: 0.12 });
+  const labAttitudes = new Map();
+  let lastCubePodId = null;
   const logger = new CsvLogger();
   const magCal = new MagCalibrationStore();
   const registry = new PodRegistry();
@@ -752,6 +757,13 @@ try {
 
   registry.onChange = (sessions, selectedId) => {
     const ids = new Set(sessions.map((s) => s.id));
+    for (const id of [...labAttitudes.keys()]) {
+      if (!ids.has(id)) labAttitudes.delete(id);
+    }
+    if (selectedId !== lastCubePodId) {
+      cube.reset();
+      lastCubePodId = selectedId;
+    }
     for (const p of plots) {
       for (const id of [...p.series.keys()]) {
         if (!ids.has(id)) p.removeSeries(id);
@@ -787,24 +799,31 @@ try {
       if (hasMag) plotMag.pushSeries(session.id, cleanFrame.eng);
     }
 
+    if (!cleanFrame.quat && !hasMag) {
+      let att = labAttitudes.get(session.id);
+      if (!att) {
+        att = new LabAttitudeTracker();
+        labAttitudes.set(session.id, att);
+      }
+      const q = att.update(cleanFrame.eng, syncedMs);
+      if (registry.selectedId === session.id) {
+        cube.setQuaternion(q.qw, q.qx, q.qy, q.qz);
+      }
+    }
+
     if (registry.selectedId === session.id) {
-      const { ax, ay, az } = cleanFrame.eng;
       if (cleanFrame.quat) {
-        const att = eulerFromQuat(
+        cube.setQuaternion(
           cleanFrame.quat.qw,
           cleanFrame.quat.qx,
           cleanFrame.quat.qy,
           cleanFrame.quat.qz
         );
-        cube.setAttitude(att.roll, att.pitch, att.yaw);
       } else if (hasMag) {
+        const { ax, ay, az } = cleanFrame.eng;
         const { mx, my, mz } = magCal.apply(session.id, cleanFrame.eng);
         const att = attitudeFromSensors(ax, ay, az, mx, my, mz);
         cube.setAttitude(att.roll, att.pitch, att.yaw);
-      } else {
-        const roll = Math.atan2(ay, az);
-        const pitch = Math.atan2(-ax, Math.hypot(ay, az) || 1e-6);
-        cube.setAttitude(roll, pitch, 0);
       }
       rateEl.textContent = String(session.rate || 0);
       gapsEl.textContent = String(session.gaps || 0);

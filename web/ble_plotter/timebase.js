@@ -7,8 +7,10 @@
  * gives the actual IMU period (a) and the intercept. Frame timestamps then
  * come from sample_index, not from BLE notify arrival (which is batched).
  *
- * Weight each sync point by 1/rtt and drop high-RTT outliers. One point plus
- * the nominal ODR is enough to start; two or more refine the slope.
+ * Weight each sync point by 1/rtt^2 and reject asymmetric BLE queueing
+ * spikes with min-RTT + MAD outlier filtering. When deviceMs is present,
+ * compose (sample_index -> device_ms) with (device_ms -> host_ms) clamped to
+ * physical crystal bounds [0.998, 1.002].
  */
 
 const DEFAULT_MAX_POINTS = 16;
@@ -67,6 +69,14 @@ export function weightedLinearFit(points) {
   return { a, b: my - a * mx };
 }
 
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
 export class PodTimeBase {
   /**
    * @param {{nominalHz?:number,maxPoints?:number,maxRttMs?:number}} [opts]
@@ -75,7 +85,7 @@ export class PodTimeBase {
     this.nominalHz = opts.nominalHz || 56;
     this.maxPoints = opts.maxPoints || DEFAULT_MAX_POINTS;
     this.maxRttMs = opts.maxRttMs || DEFAULT_MAX_RTT_MS;
-    /** @type {{sampleIndex:number,hostMs:number,rttMs:number,w:number}[]} */
+    /** @type {{sampleIndex:number,hostMs:number,rttMs:number,w:number,deviceMs:number|null}[]} */
     this.points = [];
     this.a = 1000 / this.nominalHz;
     this.b = 0;
@@ -92,7 +102,7 @@ export class PodTimeBase {
   }
 
   /**
-   * @param {{sampleIndex:number,hostMs:number,rttMs:number}} sample
+   * @param {{sampleIndex:number,hostMs:number,rttMs:number,deviceMs?:number}} sample
    */
   observe(sample) {
     const rttMs = Math.max(0, Number(sample.rttMs) || 0);
@@ -100,19 +110,56 @@ export class PodTimeBase {
     if (rttMs > this.maxRttMs) return this.snapshot();
     const sampleIndex = sample.sampleIndex >>> 0;
     const hostMs = Number(sample.hostMs);
+    if (!Number.isFinite(hostMs)) return this.snapshot();
+    const devRaw = Number(sample.deviceMs);
+    const deviceMs = Number.isFinite(devRaw) && devRaw > 0 ? devRaw : null;
     /* Deep sleep reboots the pod, so sample_index restarts at 0. A backwards
      * jump bigger than two nominal periods is a new boot, not jitter. */
     const last = this.points[this.points.length - 1];
-    if (last && sampleIndex + this.nominalHz * 2 < last.sampleIndex) {
+    if (
+      last &&
+      (sampleIndex + Math.round(this.nominalHz * 2) < last.sampleIndex ||
+        (deviceMs != null &&
+          last.deviceMs != null &&
+          deviceMs + 2000 < last.deviceMs))
+    ) {
       this.points.length = 0;
       this.ok = false;
     }
-    if (!Number.isFinite(hostMs)) return this.snapshot();
-    const w = 1 / Math.max(rttMs, 1);
-    this.points.push({ sampleIndex, hostMs, rttMs, w });
+    const clampedRtt = Math.max(rttMs, 1);
+    const w = 1 / (clampedRtt * clampedRtt);
+    this.points.push({ sampleIndex, hostMs, rttMs, w, deviceMs });
     if (this.points.length > this.maxPoints) this.points.shift();
     this._fit();
     return this.snapshot();
+  }
+
+  _selectInliers(all) {
+    if (all.length < 4) return all;
+    let minRtt = Infinity;
+    for (const p of all) {
+      if (p.rttMs < minRtt) minRtt = p.rttMs;
+    }
+    const initial = weightedLinearFit(
+      all.map((p) => ({ x: p.sampleIndex, y: p.hostMs, w: p.w }))
+    );
+    if (!initial || !Number.isFinite(initial.a) || initial.a <= 0) {
+      return all;
+    }
+    const residuals = all.map(
+      (p) => p.hostMs - (initial.a * p.sampleIndex + initial.b)
+    );
+    const med = median(residuals);
+    const madSigma =
+      1.4826 * median(residuals.map((e) => Math.abs(e - med)));
+    const errTol = Math.max(2.5 * madSigma, 4.0);
+    const rttTol = Math.max(2.2 * minRtt, minRtt + 18.0);
+    const inliers = all.filter(
+      (p, i) => Math.abs(residuals[i] - med) <= errTol && p.rttMs <= rttTol
+    );
+    const minKeep = Math.max(2, Math.floor((all.length + 1) / 2));
+    if (inliers.length >= minKeep) return inliers;
+    return [...all].sort((x, y) => x.rttMs - y.rttMs).slice(0, minKeep);
   }
 
   _fit() {
@@ -130,27 +177,67 @@ export class PodTimeBase {
       this.fitCount += 1;
       return;
     }
-    const fit = weightedLinearFit(
-      this.points.map((p) => ({ x: p.sampleIndex, y: p.hostMs, w: p.w }))
-    );
-    if (!fit || !Number.isFinite(fit.a) || fit.a <= 0) {
-      this.ok = n >= 1;
-      return;
-    }
+    const active = this._selectInliers(this.points);
     const lo = nominalA / SLOPE_TOLERANCE;
     const hi = nominalA * SLOPE_TOLERANCE;
-    if (fit.a < lo || fit.a > hi) {
-      /* Keep intercept from the newest point with nominal slope. */
-      const last = this.points[this.points.length - 1];
-      this.a = nominalA;
-      this.b = last.hostMs - this.a * last.sampleIndex;
+    const allHaveDeviceMs = active.every(
+      (p) => p.deviceMs != null && p.deviceMs > 0 && Number.isFinite(p.deviceMs)
+    );
+    if (allHaveDeviceMs) {
+      const fit1 = weightedLinearFit(
+        active.map((p) => ({ x: p.sampleIndex, y: p.deviceMs, w: 1 }))
+      );
+      const last = active[active.length - 1];
+      const bad1 =
+        !fit1 || !Number.isFinite(fit1.a) || fit1.a < lo || fit1.a > hi;
+      const a1 = bad1 ? nominalA : fit1.a;
+      const b1 = bad1 ? last.deviceMs - a1 * last.sampleIndex : fit1.b;
+      const fit2 = weightedLinearFit(
+        active.map((p) => ({ x: p.deviceMs, y: p.hostMs, w: p.w }))
+      );
+      let a2;
+      let b2;
+      if (
+        !fit2 ||
+        !Number.isFinite(fit2.a) ||
+        fit2.a < 0.998 ||
+        fit2.a > 1.002
+      ) {
+        a2 = 1;
+        let sw = 0;
+        let sd = 0;
+        for (const p of active) {
+          sw += p.w;
+          sd += p.w * (p.hostMs - p.deviceMs);
+        }
+        b2 = sw > 0 ? sd / sw : 0;
+      } else {
+        a2 = fit2.a;
+        b2 = fit2.b;
+      }
+      this.a = a2 * a1;
+      this.b = a2 * b1 + b2;
     } else {
-      this.a = fit.a;
-      this.b = fit.b;
+      const fit = weightedLinearFit(
+        active.map((p) => ({ x: p.sampleIndex, y: p.hostMs, w: p.w }))
+      );
+      if (!fit || !Number.isFinite(fit.a) || fit.a <= 0) {
+        this.ok = n >= 1;
+        return;
+      }
+      if (fit.a < lo || fit.a > hi) {
+        /* Keep intercept from the newest point with nominal slope. */
+        const last = active[active.length - 1];
+        this.a = nominalA;
+        this.b = last.hostMs - this.a * last.sampleIndex;
+      } else {
+        this.a = fit.a;
+        this.b = fit.b;
+      }
     }
     let acc = 0;
     let sw = 0;
-    for (const p of this.points) {
+    for (const p of active) {
       const err = p.hostMs - (this.a * p.sampleIndex + this.b);
       acc += p.w * err * err;
       sw += p.w;

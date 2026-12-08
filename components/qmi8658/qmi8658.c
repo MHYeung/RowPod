@@ -14,6 +14,7 @@ static const char *TAG = "qmi8658";
 #define REG_CTRL1    0x02
 #define REG_CTRL2    0x03
 #define REG_CTRL3    0x04
+#define REG_CTRL5    0x06
 #define REG_CTRL7    0x08
 #define REG_RESET    0x60
 #define RESET_VAL    0xB0
@@ -22,11 +23,14 @@ static const char *TAG = "qmi8658";
 /* CTRL1: ADDR_AI (bit6) + INT2_EN (bit4); BE=0 → little-endian → 0x50
  * CTRL2: aFS=011 (±16g) | aODR=0110 → 0x36 (112 Hz 6-DoF until live profile)
  * CTRL3: gFS=111 (±2048 dps) | gODR=0110 → 0x76
+ * CTRL5: gLPF_EN=1, gLPF_MODE=11 (13.37% ODR ≈ 7.5 Hz @ 56 Hz) -> bits[6:4]=0x70
+ *        aLPF_EN=1, aLPF_MODE=10 (5.39% ODR ≈ 3.0 Hz @ 56 Hz)  -> bits[2:0]=0x05
  * 6-DoF ODR codes: 0x7=56, 0x6=112, 0x5=224, 0x4=448.4 Hz (not accel-only 500).
  * Wide ranges avoid clipping during fast arm strokes. */
 #define CTRL1_VAL    0x50
 #define CTRL2_VAL    0x36
 #define CTRL3_VAL    0x76
+#define CTRL5_VAL    0x75
 /* CTRL7: DRDY_DIS=0 routes data-ready pulses to INT2; gEN=1, aEN=1. */
 #define CTRL7_VAL    0x03
 #define ACCEL_FS_CODE 3
@@ -73,14 +77,16 @@ esp_err_t qmi8658_init(void)
     ESP_RETURN_ON_ERROR(i2c_bus_write_reg(s_dev, REG_CTRL1, CTRL1_VAL), TAG, "CTRL1");
     ESP_RETURN_ON_ERROR(i2c_bus_write_reg(s_dev, REG_CTRL2, CTRL2_VAL), TAG, "CTRL2");
     ESP_RETURN_ON_ERROR(i2c_bus_write_reg(s_dev, REG_CTRL3, CTRL3_VAL), TAG, "CTRL3");
+    ESP_RETURN_ON_ERROR(i2c_bus_write_reg(s_dev, REG_CTRL5, CTRL5_VAL), TAG, "CTRL5");
     ESP_RETURN_ON_ERROR(i2c_bus_write_reg(s_dev, REG_CTRL7, CTRL7_VAL), TAG, "CTRL7");
 
-    uint8_t c1 = 0, c2 = 0, c3 = 0;
+    uint8_t c1 = 0, c2 = 0, c3 = 0, c5 = 0;
     ESP_RETURN_ON_ERROR(i2c_bus_read_reg(s_dev, REG_CTRL1, &c1), TAG, "rd CTRL1");
     ESP_RETURN_ON_ERROR(i2c_bus_read_reg(s_dev, REG_CTRL2, &c2), TAG, "rd CTRL2");
     ESP_RETURN_ON_ERROR(i2c_bus_read_reg(s_dev, REG_CTRL3, &c3), TAG, "rd CTRL3");
-    ESP_LOGI(TAG, "CTRL1=0x%02X CTRL2=0x%02X CTRL3=0x%02X scale a=%u LSB/g g=%u LSB/dps",
-             c1, c2, c3, s_scale.accel_lsb_per_g, s_scale.gyro_lsb_per_dps);
+    ESP_RETURN_ON_ERROR(i2c_bus_read_reg(s_dev, REG_CTRL5, &c5), TAG, "rd CTRL5");
+    ESP_LOGI(TAG, "CTRL1=0x%02X CTRL2=0x%02X CTRL3=0x%02X CTRL5=0x%02X scale a=%u LSB/g g=%u LSB/dps",
+             c1, c2, c3, c5, s_scale.accel_lsb_per_g, s_scale.gyro_lsb_per_dps);
     s_ready = true;
     return ESP_OK;
 }

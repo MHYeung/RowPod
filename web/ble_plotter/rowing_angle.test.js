@@ -4,6 +4,7 @@
  * Run: node web/ble_plotter/rowing_angle.test.js
  */
 import { OarAngleTracker, gravityBodyFromQuat, wrap180, yawAboutGravityDeg, pickShaftAxis, featherDeg } from "./rowing_angle.js";
+import { LabAttitudeTracker, rotateVecByQuat } from "./orientation.js";
 import { CrewSync, strokesToCsv, coachCatchCue, formatCatchVsStroke, featherDtVsRefMs, STROKE_CSV_COLUMNS } from "./rowing_crew.js";
 import { PodTimeBase, extendSampleIndex, weightedLinearFit } from "./timebase.js";
 import {
@@ -1169,6 +1170,421 @@ function feedSquaredGyro(tracker, { ampDeg, spm, hz, seconds, rollDeg, settleSec
   assert(indexes.length >= 2, "finishes carry a drive index");
   assertNear(indexes[indexes.length - 1], 100, 20, "a repeated swing stays near 100");
   assert(indexes.every((v) => v > 0 && v < 500), "drive index is not a watt-scale number");
+}
+
+/* --- timebase: reject asymmetric BLE queueing spikes and compose deviceMs --- */
+{
+  const tb = new PodTimeBase({ nominalHz: 56 });
+  const periodMs = 1000 / 56;
+  const rtts = [6.0, 41.0, 5.5, 6.2, 42.0, 5.8];
+  const spikes = [0.0, 35.0, 0.0, 0.0, 35.0, 0.0];
+  for (let i = 0; i < rtts.length; i++) {
+    const idx = 1000 + i * 224;
+    const devMs = 20000 + idx * periodMs;
+    const hostMs = 50000 + idx * periodMs + spikes[i];
+    tb.observe({ sampleIndex: idx, hostMs, rttMs: rtts[i], deviceMs: devMs });
+  }
+  assert(tb.ok, "two-stage timebase ok");
+  assert(tb.rmsMs < 2.0, `inlier rms < 2 ms (got ${tb.rmsMs.toFixed(2)})`);
+  assertNear(tb.fittedHz, 56.0, 0.05, "two-stage fitted Hz near 56");
+}
+
+/* --- QMI8658A 3-axis still bias (up to 40 dps) cancels before sweeping, while >50 dps spin is ignored --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  const events = [];
+  tracker.onEvent = (ev) => events.push(ev);
+  const hz = 56;
+  const dt = 1000 / hz;
+  let t = 0;
+  for (let i = 0; i < 40; i++) {
+    t += dt;
+    tracker.update(
+      { protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 15, gy: -12, gz: 18 } },
+      t
+    );
+  }
+  assertNear(tracker.snapshot().omegaBias, 18, 0.5, "3-axis still bias captures 18 dps vertical offset");
+  let maxFe = 0;
+  for (let stroke = 0; stroke < 4; stroke++) {
+    for (let i = 0; i < 48; i++) {
+      t += dt;
+      const u = (i + 0.5) / 48;
+      const w = 90 * (Math.PI / 2) * Math.sin(Math.PI * u) / (48 / hz);
+      tracker.update(
+        { protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 15, gy: -12, gz: w + 18 } },
+        t
+      );
+      if (tracker.snapshot().angleRef !== "none") {
+        maxFe = Math.max(maxFe, Math.abs(tracker.feather));
+      }
+    }
+    for (let i = 0; i < 64; i++) {
+      t += dt;
+      const u = (i + 0.5) / 64;
+      const w = -90 * (Math.PI / 2) * Math.sin(Math.PI * u) / (64 / hz);
+      tracker.update(
+        { protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 15, gy: -12, gz: w + 18 } },
+        t
+      );
+      if (tracker.snapshot().angleRef !== "none") {
+        maxFe = Math.max(maxFe, Math.abs(tracker.feather));
+      }
+    }
+  }
+  const catches = events.filter((e) => e.type === "catch");
+  const finishes = events.filter((e) => e.type === "finish");
+  assert(catches.length >= 3 && finishes.length >= 3, `3-axis biased pod detects strokes (${catches.length}/${finishes.length})`);
+  assert(maxFe < 5, `3-axis still bias prevents fake feather (${maxFe.toFixed(1)}°)`);
+
+  /* Perform a 90 deg feather roll after 3-axis bias cancel and verify angle stays drift-free. */
+  const rollStartTheta = tracker.theta;
+  for (let i = 0; i < 28; i++) {
+    t += dt;
+    const phi = ((i + 1) / 28) * (Math.PI / 2);
+    const phiDot = 90 / (28 / hz);
+    tracker.update(
+      {
+        protocol: 2,
+        eng: {
+          ax: 0,
+          ay: Math.sin(phi),
+          az: Math.cos(phi),
+          gx: phiDot + 15,
+          gy: -12,
+          gz: 18,
+        },
+      },
+      t
+    );
+  }
+  assertNear(tracker.feather, 90, 6, "3-axis biased pod tracks 90° roll accurately");
+  assertNear(tracker.theta, rollStartTheta, 4, "3-axis biased pod stays drift-free across roll");
+
+  /* Spinning fast (>50 dps) while 1 g still must NOT be absorbed as bias. */
+  const spinTracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  for (let i = 0; i < 60; i++) {
+    spinTracker.update(
+      { protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz: 70 } },
+      i * dt
+    );
+  }
+  assert(Math.abs(spinTracker.snapshot().omegaBias) < 0.1, "fast 70 dps spin ignored by still bias");
+}
+
+/* --- edge-on oar-clamp mount (g = -X) sweeping immediately detects clean strokes without fake feather --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  const events = [];
+  tracker.onEvent = (ev) => events.push(ev);
+  const hz = 56;
+  const dt = 1000 / hz;
+  let t = 0;
+  /* Brief 0.25 s still settle before immediate pin sweep. */
+  for (let i = 0; i < 14; i++) {
+    t += dt;
+    tracker.update({ protocol: 2, eng: { ax: -1, ay: 0, az: 0, gx: 0, gy: 0, gz: 0 } }, t);
+  }
+  let maxFe = 0;
+  for (let i = 0; i < 56 * 8; i++) {
+    t += dt;
+    const sec = i / 56;
+    const w = 45 * Math.PI * Math.cos(Math.PI * sec);
+    tracker.update(
+      {
+        protocol: 2,
+        eng: { ax: -1, ay: 0.04 * Math.sin(Math.PI * sec), az: 0, gx: -w, gy: 0, gz: 0 },
+      },
+      t
+    );
+    if (tracker.snapshot().angleRef !== "none") {
+      maxFe = Math.max(maxFe, Math.abs(tracker.feather));
+    }
+  }
+  const catches = events.filter((e) => e.type === "catch");
+  const finishes = events.filter((e) => e.type === "finish");
+  const feathers = events.filter((e) => e.type === "feather");
+  assert(catches.length >= 3 && finishes.length >= 3, `edge-on -X mount detected strokes (${catches.length}/${finishes.length})`);
+  assertNear(finishes[finishes.length - 1].theta - catches[catches.length - 1].theta, 90, 3, "edge-on arc within 3°");
+  assert(maxFe < 8, `edge-on pure sweep max feather ${maxFe.toFixed(1)}° < 8°`);
+  assertEq(feathers.length, 0, "edge-on pure sweep emits 0 feather events");
+  assertEq(tracker._shaftConfident, false, "pure pin sweep does not falsely lock shaft vector");
+}
+
+/* --- pure pin sweep with mild off-axis hand wobble detects every stroke without false feather --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  const events = [];
+  tracker.onEvent = (ev) => events.push(ev);
+  const hz = 56;
+  const dt = 1000 / hz;
+  let t = 0;
+  for (let i = 0; i < 14; i++) {
+    t += dt;
+    tracker.update({ protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz: 0 } }, t);
+  }
+  tracker.zero();
+  for (let i = 0; i < 56 * 10; i++) {
+    t += dt;
+    const sec = i / 56;
+    const gz = 45 * Math.PI * Math.cos(Math.PI * sec);
+    const wobble = 12 * Math.sin(4 * Math.PI * sec);
+    const tilt = 0.05 * Math.sin(Math.PI * sec);
+    tracker.update(
+      { protocol: 2, eng: { ax: tilt, ay: 0, az: 1, gx: wobble, gy: -wobble * 0.5, gz } },
+      t
+    );
+  }
+  const catches = events.filter((e) => e.type === "catch");
+  const finishes = events.filter((e) => e.type === "finish");
+  const feathers = events.filter((e) => e.type === "feather");
+  assert(catches.length >= 4 && finishes.length >= 4, `wobbly pin sweep keeps all strokes (${catches.length}/${finishes.length})`);
+  assertEq(feathers.length, 0, "wobbly pin sweep emits 0 feather events");
+  assertEq(tracker._shaftConfident, false, "wobbly pin sweep does not lock shaft vector");
+}
+
+/* --- LabAttitudeTracker avoids +Y gimbal-lock flicker when tilting +Z toward -X past 90° --- */
+{
+  const lab = new LabAttitudeTracker();
+  const hz = 56;
+  const dt = 1000 / hz;
+  let t = 0;
+  let maxYAt90 = 0;
+  let minXAt90 = Infinity;
+  for (let i = 0; i <= 112; i++) {
+    t += dt;
+    const ang = (i / 112) * (135 * (Math.PI / 180));
+    const gyDps = (135 / 2);
+    const q = lab.update(
+      {
+        ax: -Math.sin(ang),
+        ay: 0.03,
+        az: Math.cos(ang),
+        gx: 0,
+        gy: gyDps,
+        gz: 0,
+      },
+      t
+    );
+    const deg = (ang * 180) / Math.PI;
+    if (deg >= 87 && deg <= 93) {
+      const nX = rotateVecByQuat(q, -1, 0, 0);
+      const pY = rotateVecByQuat(q, 0, 1, 0);
+      minXAt90 = Math.min(minXAt90, nX.z);
+      maxYAt90 = Math.max(maxYAt90, Math.abs(pY.z));
+    }
+  }
+  assert(minXAt90 > 0.98, `-X faces viewer smoothly near 90° tilt (z=${minXAt90.toFixed(3)})`);
+  assert(maxYAt90 < 0.06, `+Y does not flicker toward viewer near 90° tilt (|z|=${maxYAt90.toFixed(3)})`);
+}
+
+/* --- pitched 8-degree oar with feather roll keeps catch and finish aligned --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  const hz = 56;
+  const dt = 1000 / hz;
+  const tilt = (8 * Math.PI) / 180;
+  const sinT = Math.sin(tilt);
+  const cosT = Math.cos(tilt);
+  let phiDeg = 0;
+  let t = 0;
+  const stepWithRates = (phiDotDps, psiDotDps) => {
+    t += dt;
+    const midPhi = ((phiDeg + 0.5 * phiDotDps * (dt / 1000)) * Math.PI) / 180;
+    phiDeg += phiDotDps * (dt / 1000);
+    const endPhi = (phiDeg * Math.PI) / 180;
+    const c = Math.cos(endPhi);
+    const s = Math.sin(endPhi);
+    const gxB = -sinT;
+    const gyB = cosT * s;
+    const gzB = cosT * c;
+    const gmx = -sinT;
+    const gmy = cosT * Math.sin(midPhi);
+    const gmz = cosT * Math.cos(midPhi);
+    tracker.update(
+      {
+        protocol: 2,
+        eng: {
+          ax: gxB,
+          ay: gyB,
+          az: gzB,
+          gx: phiDotDps + psiDotDps * gmx,
+          gy: psiDotDps * gmy,
+          gz: psiDotDps * gmz,
+        },
+      },
+      t
+    );
+  };
+  for (let i = 0; i < 20; i++) stepWithRates(0, 0);
+  tracker.zero();
+  for (let i = 0; i < 36; i++) {
+    const u = (i + 0.5) / 36;
+    stepWithRates(0, (-50 * (Math.PI / 2) * Math.sin(Math.PI * u)) / (36 / hz));
+  }
+  for (let stroke = 0; stroke < 5; stroke++) {
+    const driveSteps = 56;
+    const recSteps = 84;
+    const earlyRollDeg = 20;
+    const rollStart = stroke >= 2 ? 46 : 56;
+    const earlyRollDps = stroke >= 2 ? earlyRollDeg / ((driveSteps - rollStart) / hz) : 0;
+    for (let i = 0; i < driveSteps; i++) {
+      const u = (i + 0.5) / driveSteps;
+      const psiDot = (85 * (Math.PI / 2) * Math.sin(Math.PI * u)) / (driveSteps / hz);
+      stepWithRates(i >= rollStart ? earlyRollDps : 0, psiDot);
+    }
+    const peakFeatherTarget = 80 - phiDeg;
+    for (let i = 0; i < recSteps; i++) {
+      const psiDot = (-85 * (Math.PI / 2) * Math.sin(Math.PI * ((i + 0.5) / recSteps))) / (recSteps / hz);
+      const half = Math.floor(recSteps / 2);
+      const phiDot =
+        i < half
+          ? (peakFeatherTarget * (Math.PI / 2) * Math.sin(Math.PI * ((i + 0.5) / half))) / (half / hz)
+          : (-80 * (Math.PI / 2) * Math.sin(Math.PI * ((i - half + 0.5) / (recSteps - half)))) / ((recSteps - half) / hz);
+      stepWithRates(phiDot, psiDot);
+    }
+  }
+  for (let i = 0; i < 56; i++) {
+    const u = (i + 0.5) / 56;
+    stepWithRates(0, (85 * (Math.PI / 2) * Math.sin(Math.PI * u)) / (56 / hz));
+  }
+  for (let i = 0; i < 10; i++) stepWithRates(300, -5 * (i + 1));
+  assert(tracker.lastCatch && tracker.lastFinish, "pitched oar produced catch+finish");
+  assertNear(tracker.lastCatch.theta, -50, 1.5, "pitched oar catch aligned within 1.5°");
+  assertNear(tracker.lastFinish.theta, 35, 1.5, "pitched oar finish aligned within 1.5°");
+}
+
+/* --- measured Zero + half-slide build stroke keeps full-slide catch/finish aligned --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  const hz = 56;
+  const dt = 1000 / hz;
+  tracker.update({ protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz: 0 } }, 0);
+  tracker.zero();
+  let t = 0;
+  const moveTo = (fromDeg, toDeg, steps) => {
+    const delta = toDeg - fromDeg;
+    const dur = steps / hz;
+    for (let i = 0; i < steps; i++) {
+      t += dt;
+      const u = (i + 0.5) / steps;
+      const gz = (delta * (Math.PI / 2) * Math.sin(Math.PI * u)) / dur;
+      tracker.update({ protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz } }, t);
+    }
+  };
+  moveTo(0, -35, 28);
+  moveTo(-35, 30, 48);
+  moveTo(30, -58, 84);
+  for (let s = 0; s < 9; s++) {
+    moveTo(-58, 34, 56);
+    moveTo(34, -58, 84);
+  }
+  moveTo(-58, 34, 56);
+  moveTo(34, -58, 12);
+  const snap = tracker.snapshot();
+  assertNear(snap.lastCatch.theta, -58, 1.5, "build-stroke full catch stays at -58°");
+  assertNear(snap.lastFinish.theta, 34, 1.5, "build-stroke full finish stays at +34°");
+  assert(Math.abs(snap.omegaBias) < 0.25, "build stroke does not corrupt bias");
+  assertEq(snap.confidence, "high", "zero confidence reaches high after build stroke");
+}
+
+/* --- auto centre re-centres immediately when short start stroke lengthens --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  tracker.setNominalCentre(-12);
+  const hz = 56;
+  const dt = 1000 / hz;
+  tracker.update({ protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz: 0 } }, 0);
+  let t = 0;
+  const moveTo = (fromDeg, toDeg, steps) => {
+    const delta = toDeg - fromDeg;
+    const dur = steps / hz;
+    for (let i = 0; i < steps; i++) {
+      t += dt;
+      const u = (i + 0.5) / steps;
+      const gz = (delta * (Math.PI / 2) * Math.sin(Math.PI * u)) / dur;
+      tracker.update({ protocol: 2, eng: { ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz } }, t);
+    }
+  };
+  moveTo(0, -30, 28);
+  moveTo(-30, 20, 42);
+  moveTo(20, -60, 84);
+  moveTo(-60, 30, 56);
+  moveTo(30, -60, 12);
+  const c = tracker.lastCatch.theta;
+  const f = tracker.lastFinish.theta;
+  assertNear(0.5 * (c + f), -12, 1.5, "auto centre re-centres after short start stroke");
+  assertNear(f - c, 90, 1.5, "full slide arc preserved at 90°");
+}
+
+/* --- skewed 22-degree mount learns 3D shaft vector and keeps drive feather flat --- */
+{
+  const tracker = new OarAngleTracker({ omegaPeakMin: 20, refractoryMs: 300 });
+  const hz = 56;
+  const dt = 1000 / hz;
+  const yawRad = (22 * Math.PI) / 180;
+  const sx = Math.cos(yawRad);
+  const sy = Math.sin(yawRad);
+  const lx = -sy;
+  const ly = sx;
+  const tilt = (8 * Math.PI) / 180;
+  const sinT = Math.sin(tilt);
+  const cosT = Math.cos(tilt);
+  const step = (phi, phiDot, psiDot, tMs) => {
+    const c = Math.cos(phi);
+    const s = Math.sin(phi);
+    const gxB = sinT * sx + cosT * s * lx;
+    const gyB = sinT * sy + cosT * s * ly;
+    const gzB = cosT * c;
+    tracker.update(
+      {
+        protocol: 2,
+        eng: {
+          ax: gxB,
+          ay: gyB,
+          az: gzB,
+          gx: phiDot * sx + psiDot * gxB,
+          gy: phiDot * sy + psiDot * gyB,
+          gz: psiDot * gzB,
+        },
+      },
+      tMs
+    );
+  };
+  let t = 0;
+  for (let i = 0; i < 20; i++) {
+    t += dt;
+    step(0, 0, 0, t);
+  }
+  tracker.zero();
+  for (let stroke = 0; stroke < 3; stroke++) {
+    for (let i = 0; i < 45; i++) {
+      t += dt;
+      const u = (i + 0.5) / 45;
+      step(0, 0, 140 * Math.sin(Math.PI * u), t);
+    }
+    const rec = 60;
+    for (let i = 0; i < rec; i++) {
+      t += dt;
+      const u = (i + 0.5) / rec;
+      const phi = ((80 * Math.PI) / 180) * Math.sin(Math.PI * u);
+      const phiDot = (80 * Math.PI * Math.cos(Math.PI * u)) / (rec / hz);
+      const psiDot = -105 * Math.sin(Math.PI * u);
+      step(phi, phiDot, psiDot, t);
+    }
+  }
+  let minF = Infinity;
+  let maxF = -Infinity;
+  for (let i = 0; i < 45; i++) {
+    t += dt;
+    const u = (i + 0.5) / 45;
+    step(0, 0, 140 * Math.sin(Math.PI * u), t);
+    const f = tracker.snapshot().feather;
+    if (f < minF) minF = f;
+    if (f > maxF) maxF = f;
+  }
+  assertEq(tracker.snapshot().featherTrusted, true, "skewed 22° mount keeps feather trusted");
+  assert(maxF - minF < 4, `skewed drive feather spread ${(maxF - minF).toFixed(2)}° < 4°`);
 }
 
 console.log(`rowing tests: ${passed} passed, ${failed} failed`);

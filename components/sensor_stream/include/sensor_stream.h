@@ -97,6 +97,13 @@ uint32_t sensor_stream_dropped_count(void);
 /** @brief Current monotonic sample index (next value to be assigned). */
 uint32_t sensor_stream_sample_index(void);
 
+/**
+ * @brief Atomically read the latest completed sample_index and its DRDY timestamp (us).
+ *
+ * Returns false until the first sample completes after init.
+ */
+bool sensor_stream_get_sync_latch(uint32_t *out_sample_index, uint64_t *out_drdy_us);
+
 esp_err_t sensor_stream_get_meta(sensor_proto_meta_t *out);
 
 #ifdef __cplusplus

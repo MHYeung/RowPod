@@ -19,6 +19,8 @@ extern "C" {
 #define SENSOR_PROTO_DATA_FUSED_UUID_STR "9b7e1004-2b2f-4f71-9b86-4bb2e6d54f00"
 /** One notify per completed stroke for a speed-coach central. 20 bytes, MTU 23. */
 #define SENSOR_PROTO_DATA_SUMMARY_UUID_STR "9b7e1005-2b2f-4f71-9b86-4bb2e6d54f00"
+/** Throttled live oar angle for the speed-coach gauge. 12 bytes, MTU 23. */
+#define SENSOR_PROTO_DATA_ANGLE_UUID_STR "9b7e1006-2b2f-4f71-9b86-4bb2e6d54f00"
 
 /** Pod configuration / software-sync service (fixed protocol UUIDs). */
 #define SENSOR_PROTO_CFG_SVC_UUID_STR   "9b7e2000-2b2f-4f71-9b86-4bb2e6d54f00"
@@ -55,10 +57,17 @@ extern "C" {
 #define SENSOR_PROTO_CFG_SYNC_RSP_LEN  20
 #define SENSOR_PROTO_SUMMARY_LEN       20
 #define SENSOR_PROTO_SUMMARY_VER       1
+#define SENSOR_PROTO_ANGLE_LEN         12
+#define SENSOR_PROTO_ANGLE_VER         1
 /** summary.flags */
 #define SENSOR_PROTO_SUMMARY_FLAG_ZEROED  0x01
 #define SENSOR_PROTO_SUMMARY_FLAG_FEATHER 0x02
 #define SENSOR_PROTO_SUMMARY_FLAG_VALID   0x04
+/** angle.flags */
+#define SENSOR_PROTO_ANGLE_FLAG_ZEROED    0x01
+#define SENSOR_PROTO_ANGLE_FLAG_FEATHER   0x02
+#define SENSOR_PROTO_ANGLE_FLAG_DRIVE     0x04
+#define SENSOR_PROTO_ANGLE_FLAG_REF_VALID 0x08
 /** Writes to the coach-control characteristic. SET_SIGN carries a second byte. */
 #define SENSOR_PROTO_COACH_ZERO     1
 #define SENSOR_PROTO_COACH_SET_SIGN 2
@@ -130,6 +139,7 @@ extern "C" {
 #define SENSOR_PROTO_CAP_FLAG_32BIT_SEQ       0x10
 #define SENSOR_PROTO_CAP_FLAG_FUSED_FRAME     0x20
 #define SENSOR_PROTO_CAP_FLAG_COACH_SUMMARY   0x40
+#define SENSOR_PROTO_CAP_FLAG_COACH_ANGLE     0x80
 /** Rate support bitmask bits. */
 #define SENSOR_PROTO_RATE_MASK_56             0x01
 #define SENSOR_PROTO_RATE_MASK_112            0x02
@@ -274,6 +284,24 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(sensor_proto_summary_t) == SENSOR_PROTO_SUMMARY_LEN,
                "coach summary size");
+
+/**
+ * @brief Live oar angle for the speed-coach gauge.
+ *
+ * Angles are decidegrees (0.1 deg). omega_ddps is 0.1 deg/s about gravity.
+ * A coach subscribes only while its oar page is on screen.
+ */
+typedef struct __attribute__((packed)) {
+    uint8_t ver;
+    uint8_t flags;
+    int16_t theta_ddeg;
+    int16_t feather_ddeg;
+    int16_t omega_ddps;
+    uint32_t sample_index;
+} sensor_proto_angle_t;
+
+_Static_assert(sizeof(sensor_proto_angle_t) == SENSOR_PROTO_ANGLE_LEN,
+               "coach angle size");
 
 typedef struct __attribute__((packed)) {
     uint8_t ver;

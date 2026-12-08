@@ -443,6 +443,7 @@ export class PodRegistry {
       sampleIndex,
       hostMs: sync.clientMid,
       rttMs: sync.rttMs,
+      deviceMs: sync.deviceMs,
     });
   }
 

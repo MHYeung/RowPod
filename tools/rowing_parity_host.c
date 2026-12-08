@@ -112,13 +112,13 @@ int main(int argc, char **argv)
             continue;
         }
         rowing_stroke_t stroke;
-        uint32_t t_ms = (uint32_t)strtod(b_ms, NULL);
-        if (rowing_metrics_push(n, (float)strtod(b_ax, NULL), (float)strtod(b_ay, NULL),
-                                (float)strtod(b_az, NULL), (float)strtod(b_gx, NULL),
-                                (float)strtod(b_gy, NULL), (float)strtod(b_gz, NULL),
-                                t_ms, &stroke)) {
+        double t_ms = strtod(b_ms, NULL);
+        if (rowing_metrics_push_ms(n, (float)strtod(b_ax, NULL), (float)strtod(b_ay, NULL),
+                                   (float)strtod(b_az, NULL), (float)strtod(b_gx, NULL),
+                                   (float)strtod(b_gy, NULL), (float)strtod(b_gz, NULL),
+                                   t_ms, &stroke)) {
             printf("F %.3f %.3f %.3f %.3f\n", stroke.catch_deg, stroke.finish_deg,
-                   stroke.arc_deg, (double)t_ms);
+                   stroke.arc_deg, t_ms);
         }
         n++;
     }
